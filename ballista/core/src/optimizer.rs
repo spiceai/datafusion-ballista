@@ -28,13 +28,14 @@
 
 use std::sync::Arc;
 
-use datafusion::common::tree_node::Transformed;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchemaRef, Result};
 use datafusion::functions_aggregate::expr_fn::count;
+use datafusion::logical_expr::Volatility;
 use datafusion::logical_expr::expr::InSubquery;
 use datafusion::logical_expr::utils::{conjunction, split_conjunction_owned};
 use datafusion::logical_expr::{
-    Expr, ExprSchemable, Filter, JoinType, LogicalPlan, LogicalPlanBuilder,
+    Distinct, Expr, ExprSchemable, Filter, JoinType, LogicalPlan, LogicalPlanBuilder,
 };
 use datafusion::optimizer::optimizer::ApplyOrder;
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
@@ -161,9 +162,10 @@ fn as_negated_in_subquery(expr: &Expr) -> Option<&InSubquery> {
 
 /// Returns the negated `IN` subquery to rewrite, or `None` when the conjunct
 /// should be left for DataFusion's own subquery decorrelation: correlated
-/// subqueries, multi-column subqueries, volatile probe expressions, and
-/// predicates whose keys are provably non-nullable (those never become
-/// null-aware joins in the first place).
+/// subqueries, multi-column subqueries, probe expressions that are volatile or
+/// read a subquery or an enclosing query, subqueries whose rows can differ
+/// between reads, and predicates whose keys are provably non-nullable (those
+/// never become null-aware joins in the first place).
 fn rewritable_in_subquery<'a>(
     conjunct: &'a Expr,
     input_schema: &DFSchemaRef,
@@ -176,7 +178,10 @@ fn rewritable_in_subquery<'a>(
     if subquery_schema.fields().len() != 1 {
         return None;
     }
-    if in_subquery.expr.is_volatile() {
+    if !probe_is_plain(&in_subquery.expr) {
+        return None;
+    }
+    if !yields_the_same_rows_each_time(&in_subquery.subquery.subquery) {
         return None;
     }
     let expr_nullable = in_subquery
@@ -189,6 +194,88 @@ fn rewritable_in_subquery<'a>(
         return None;
     }
     Some(in_subquery)
+}
+
+/// Whether every read of `plan` yields the same rows.
+///
+/// The rewrite reads the subquery twice, once for the anti join and once for
+/// the count aggregate, and the distributed planner can run each read on its
+/// own tasks. The answer is right only when both reads agree on whether the
+/// subquery is empty and whether it holds a NULL. So the rewrite takes only
+/// subqueries built from operators whose output does not depend on row arrival
+/// order or on chance: no limit, window function, `DISTINCT ON`, extension
+/// node, aggregate outside `ORDER_INDEPENDENT_AGGREGATES` (such as
+/// `first_value` or `any_value`), or volatile expression, in the subquery or in
+/// any subquery nested in it.
+fn yields_the_same_rows_each_time(plan: &LogicalPlan) -> bool {
+    let mut same_rows = true;
+    let visited = plan.apply_with_subqueries(|node| {
+        let order_independent = match node {
+            LogicalPlan::Projection(_)
+            | LogicalPlan::Filter(_)
+            | LogicalPlan::SubqueryAlias(_)
+            | LogicalPlan::Subquery(_)
+            | LogicalPlan::Join(_)
+            | LogicalPlan::Union(_)
+            | LogicalPlan::Distinct(Distinct::All(_))
+            | LogicalPlan::Values(_)
+            | LogicalPlan::EmptyRelation(_)
+            | LogicalPlan::Unnest(_) => true,
+            LogicalPlan::Sort(sort) => sort.fetch.is_none(),
+            LogicalPlan::TableScan(scan) => scan.fetch.is_none(),
+            LogicalPlan::Aggregate(aggregate) => aggregate
+                .aggr_expr
+                .iter()
+                .all(aggregates_are_order_independent),
+            _ => false,
+        };
+        if !order_independent || node.expressions().iter().any(Expr::is_volatile) {
+            same_rows = false;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    visited.is_ok() && same_rows
+}
+
+/// Aggregate functions whose result does not depend on which input row arrives
+/// first. Order sensitivity as DataFusion reports it is not enough: `any_value`
+/// reports itself insensitive and returns whichever value arrives first.
+const ORDER_INDEPENDENT_AGGREGATES: &[&str] =
+    &["count", "sum", "min", "max", "avg", "bool_and", "bool_or"];
+
+/// Whether every aggregate function in `expr` gives the same result whatever
+/// order its input rows arrive in, and on every call.
+fn aggregates_are_order_independent(expr: &Expr) -> bool {
+    !expr
+        .exists(|e| {
+            Ok(matches!(
+                e,
+                Expr::AggregateFunction(aggregate)
+                    if !ORDER_INDEPENDENT_AGGREGATES.contains(&aggregate.func.name())
+                        || aggregate.func.signature().volatility == Volatility::Volatile
+            ))
+        })
+        .unwrap_or(true)
+}
+
+/// Whether the probe expression can be evaluated twice, once in the anti join
+/// and once in the filter above it, with the same result: it must not be
+/// volatile, read a subquery, or refer to an enclosing query.
+fn probe_is_plain(expr: &Expr) -> bool {
+    !expr.is_volatile()
+        && !expr.contains_outer()
+        && !expr
+            .exists(|e| {
+                Ok(matches!(
+                    e,
+                    Expr::ScalarSubquery(_)
+                        | Expr::Exists(_)
+                        | Expr::InSubquery(_)
+                        | Expr::SetComparison(_)
+                ))
+            })
+            .unwrap_or(true)
 }
 
 /// Rewrites every eligible `NOT IN` conjunct of `filter`, returning the
@@ -289,7 +376,13 @@ mod tests {
 
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::execution::SessionStateBuilder;
+    use datafusion::functions::math::expr_fn::random;
+    use datafusion::functions_aggregate::expr_fn::{any_value, avg, first_value, sum};
+    use datafusion::functions_window::expr_fn::row_number;
+    use datafusion::logical_expr::Operator;
     use datafusion::logical_expr::builder::LogicalTableSource;
+    use datafusion::logical_expr::expr::{SetComparison, SetQuantifier};
+    use datafusion::logical_expr::expr_fn::{cast, out_ref_col, scalar_subquery};
     use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder};
     use datafusion::optimizer::Optimizer;
     use datafusion::prelude::{SessionConfig, col, lit, not_in_subquery};
@@ -428,6 +521,198 @@ mod tests {
             display.contains("IN (<subquery>)"),
             "non-nullable keys do not need the rewrite:\n{display}"
         );
+    }
+
+    fn not_in_plan_over(subquery: LogicalPlan) -> LogicalPlan {
+        LogicalPlanBuilder::from(scan("t1", "a", true))
+            .filter(not_in_subquery(col("a"), Arc::new(subquery)))
+            .unwrap()
+            .build()
+            .unwrap()
+    }
+
+    fn is_rewritten(plan: LogicalPlan) -> (bool, String) {
+        let display = format!("{}", optimize(plan).display_indent());
+        (display.contains("__ballista_not_in"), display)
+    }
+
+    fn assert_kept(subquery: LogicalPlan, why: &str) {
+        let (rewritten, display) = is_rewritten(not_in_plan_over(subquery));
+        assert!(!rewritten, "{why}:\n{display}");
+    }
+
+    fn assert_rewritten(subquery: LogicalPlan, why: &str) {
+        let (rewritten, display) = is_rewritten(not_in_plan_over(subquery));
+        assert!(rewritten, "{why}:\n{display}");
+        assert!(display.contains("LeftAnti"), "{display}");
+    }
+
+    #[test]
+    fn keeps_not_in_when_the_subquery_is_volatile() {
+        let subquery = LogicalPlanBuilder::from(scan("t2", "b", true))
+            .filter(random().lt(lit(0.5)))
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_kept(subquery, "a volatile subquery must not be read twice");
+    }
+
+    #[test]
+    fn keeps_not_in_when_a_nested_subquery_is_volatile() {
+        let inner = LogicalPlanBuilder::from(scan("t3", "c", true))
+            .filter(random().lt(lit(0.5)))
+            .unwrap()
+            .build()
+            .unwrap();
+        let subquery = LogicalPlanBuilder::from(scan("t2", "b", true))
+            .filter(datafusion::prelude::in_subquery(col("b"), Arc::new(inner)))
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_kept(
+            subquery,
+            "a volatile subquery nested in the subquery must not be read twice",
+        );
+    }
+
+    #[test]
+    fn keeps_not_in_when_the_subquery_keeps_only_some_rows() {
+        let limited = LogicalPlanBuilder::from(scan("t2", "b", true))
+            .limit(0, Some(10))
+            .unwrap()
+            .build()
+            .unwrap();
+        let sorted_with_fetch = LogicalPlanBuilder::from(scan("t2", "b", true))
+            .sort_with_limit(vec![col("b").sort(true, false)], Some(10))
+            .unwrap()
+            .build()
+            .unwrap();
+        let schema = Schema::new(vec![Field::new("b", DataType::Int32, true)]);
+        let scan_with_fetch = LogicalPlanBuilder::scan_with_filters_fetch(
+            "t2",
+            Arc::new(LogicalTableSource::new(Arc::new(schema))),
+            None,
+            vec![],
+            Some(10),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+
+        for subquery in [limited, sorted_with_fetch, scan_with_fetch] {
+            assert_kept(
+                subquery,
+                "a subquery that keeps only some rows must not be read twice",
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_not_in_when_the_subquery_picks_rows_by_their_order() {
+        let windowed = LogicalPlanBuilder::from(scan("t2", "b", true))
+            .window(vec![row_number()])
+            .unwrap()
+            .project(vec![col("b")])
+            .unwrap()
+            .build()
+            .unwrap();
+        let first = LogicalPlanBuilder::from(scan("t2", "b", true))
+            .aggregate(Vec::<Expr>::new(), vec![first_value(col("b"), vec![])])
+            .unwrap()
+            .build()
+            .unwrap();
+        let any = LogicalPlanBuilder::from(scan("t2", "b", true))
+            .aggregate(Vec::<Expr>::new(), vec![any_value(col("b"))])
+            .unwrap()
+            .build()
+            .unwrap();
+
+        for subquery in [windowed, first, any] {
+            assert_kept(
+                subquery,
+                "a subquery whose rows depend on input order must not be read twice",
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_not_in_when_the_probe_is_not_plain() {
+        let not_in_t2 =
+            |probe: Expr| not_in_subquery(probe, Arc::new(scan("t2", "b", true)));
+        let reads_a_subquery =
+            not_in_t2(scalar_subquery(Arc::new(scan("t3", "c", true))));
+        let refers_to_an_enclosing_query =
+            not_in_t2(out_ref_col(DataType::Int32, "outer.a"));
+        let volatile = not_in_t2(col("a") + cast(random(), DataType::Int32));
+        let Expr::ScalarSubquery(t3) = scalar_subquery(Arc::new(scan("t3", "c", true)))
+        else {
+            unreachable!("scalar_subquery builds a ScalarSubquery expression");
+        };
+        let compares_with_a_set = not_in_t2(cast(
+            Expr::SetComparison(SetComparison::new(
+                Box::new(col("a")),
+                t3,
+                Operator::Gt,
+                SetQuantifier::All,
+            )),
+            DataType::Int32,
+        ));
+
+        for predicate in [
+            reads_a_subquery,
+            refers_to_an_enclosing_query,
+            volatile,
+            compares_with_a_set,
+        ] {
+            let plan = LogicalPlanBuilder::from(scan("t1", "a", true))
+                .filter(predicate)
+                .unwrap()
+                .build()
+                .unwrap();
+            let (rewritten, display) = is_rewritten(plan);
+            assert!(
+                !rewritten,
+                "a probe that is not evaluated the same way twice must not be duplicated:\n{display}"
+            );
+        }
+    }
+
+    #[test]
+    fn rewrites_not_in_over_subqueries_whose_rows_are_fixed() {
+        let filtered = LogicalPlanBuilder::from(scan("t2", "b", true))
+            .filter(col("b").gt(lit(5)))
+            .unwrap()
+            .build()
+            .unwrap();
+        let sorted = LogicalPlanBuilder::from(scan("t2", "b", true))
+            .sort(vec![col("b").sort(true, false)])
+            .unwrap()
+            .build()
+            .unwrap();
+        let summed = LogicalPlanBuilder::from(scan("t2", "b", true))
+            .aggregate(Vec::<Expr>::new(), vec![sum(col("b"))])
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let nested = LogicalPlanBuilder::from(scan("t2", "b", true))
+            .filter(datafusion::prelude::in_subquery(
+                col("b"),
+                Arc::new(scan("t3", "c", true)),
+            ))
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let averaged = LogicalPlanBuilder::from(scan("t2", "b", true))
+            .aggregate(Vec::<Expr>::new(), vec![avg(col("b"))])
+            .unwrap()
+            .build()
+            .unwrap();
+
+        for subquery in [filtered, sorted, summed, averaged, nested] {
+            assert_rewritten(subquery, "a subquery whose rows are fixed is rewritten");
+        }
     }
 
     #[test]

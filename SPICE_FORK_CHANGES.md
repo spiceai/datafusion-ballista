@@ -152,6 +152,7 @@ listed below. `take.yml`/`stale.yml` (ASF probot configs) stay deleted.
 | Parquet `metadata_size_hint` round-trip workaround | #29 | present (restored on merge) | Root bug still in DF54 proto | keep; file DF fix | `fix_parquet_metadata_size_hint` in `execution_engine.rs` |
 | HashJoin dynamic-filter strip | #33 | present (upstream default) | Upstream globally disables (`enable_dynamic_filter_pushdown=false` on `54.0.0`) | `adopt-upstream` | `enable_dynamic_filter_pushdown` false in `extension.rs` |
 | Null-aware anti-join guards | #58 | present | **Open** `apache#2188` (tracks `#2187`); revised to run the hash join in one task after distributed validation. `#2193` tracks the default sort-merge path dropping null-aware semantics | keep until #2188 merges; #2193 remains P0 correctness for default planning | `null_aware` guards + tests in vendored `join_selection.rs` |
+| `NOT IN` rewrite takes only subqueries whose rows are the same on every read | #PR | present | Upstream `NotInSubqueryRewrite` (`apache#2199`) reads the subquery twice and checks only the probe expression for volatility | keep; propose upstream | `yields_the_same_rows_each_time`, `probe_is_plain` in `core/src/optimizer.rs` |
 
 ### Observability
 
