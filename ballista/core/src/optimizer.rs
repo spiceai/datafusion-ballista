@@ -29,7 +29,7 @@
 use std::sync::Arc;
 
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{Column, DFSchemaRef, Result};
+use datafusion::common::{Column, DFSchema, DFSchemaRef, Result};
 use datafusion::functions_aggregate::expr_fn::count;
 use datafusion::logical_expr::Volatility;
 use datafusion::logical_expr::expr::InSubquery;
@@ -223,10 +223,13 @@ fn yields_the_same_rows_each_time(plan: &LogicalPlan) -> bool {
             | LogicalPlan::Unnest(_) => true,
             LogicalPlan::Sort(sort) => sort.fetch.is_none(),
             LogicalPlan::TableScan(scan) => scan.fetch.is_none(),
-            LogicalPlan::Aggregate(aggregate) => aggregate
-                .aggr_expr
-                .iter()
-                .all(aggregates_are_order_independent),
+            LogicalPlan::Aggregate(aggregate) => {
+                let schema = aggregate.input.schema();
+                aggregate
+                    .aggr_expr
+                    .iter()
+                    .all(|expr| aggregates_are_order_independent(expr, schema))
+            }
             _ => false,
         };
         if !order_independent || node.expressions().iter().any(Expr::is_volatile) {
@@ -240,21 +243,29 @@ fn yields_the_same_rows_each_time(plan: &LogicalPlan) -> bool {
 
 /// Aggregate functions whose result does not depend on which input row arrives
 /// first. Order sensitivity as DataFusion reports it is not enough: `any_value`
-/// reports itself insensitive and returns whichever value arrives first.
+/// reports itself insensitive and returns whichever value arrives first. All
+/// but `count` are taken only over non-floating-point arguments, because a
+/// floating-point sum depends on the order it adds in, and a grouped
+/// `min`/`max` over a `NaN` on the order it compares in.
 const ORDER_INDEPENDENT_AGGREGATES: &[&str] =
     &["count", "sum", "min", "max", "avg", "bool_and", "bool_or"];
 
-/// Whether every aggregate function in `expr` gives the same result whatever
-/// order its input rows arrive in, and on every call.
-fn aggregates_are_order_independent(expr: &Expr) -> bool {
+/// Whether every aggregate function in `expr`, over rows of `schema`, gives the
+/// same result whatever order its input rows arrive in, and on every call.
+fn aggregates_are_order_independent(expr: &Expr, schema: &DFSchema) -> bool {
     !expr
         .exists(|e| {
-            Ok(matches!(
-                e,
-                Expr::AggregateFunction(aggregate)
-                    if !ORDER_INDEPENDENT_AGGREGATES.contains(&aggregate.func.name())
-                        || aggregate.func.signature().volatility == Volatility::Volatile
-            ))
+            let Expr::AggregateFunction(aggregate) = e else {
+                return Ok(false);
+            };
+            let name = aggregate.func.name();
+            let order_dependent = !ORDER_INDEPENDENT_AGGREGATES.contains(&name)
+                || aggregate.func.signature().volatility == Volatility::Volatile
+                || (name != "count"
+                    && aggregate.params.args.iter().any(|arg| {
+                        arg.get_type(schema).map_or(true, |t| t.is_floating())
+                    }));
+            Ok(order_dependent)
         })
         .unwrap_or(true)
 }
@@ -627,7 +638,19 @@ mod tests {
             .build()
             .unwrap();
 
-        for subquery in [windowed, first, any] {
+        let float_schema = Schema::new(vec![Field::new("f", DataType::Float64, true)]);
+        let float_sum = LogicalPlanBuilder::scan(
+            "t2",
+            Arc::new(LogicalTableSource::new(Arc::new(float_schema))),
+            None,
+        )
+        .unwrap()
+        .aggregate(Vec::<Expr>::new(), vec![sum(col("f"))])
+        .unwrap()
+        .build()
+        .unwrap();
+
+        for subquery in [windowed, first, any, float_sum] {
             assert_kept(
                 subquery,
                 "a subquery whose rows depend on input order must not be read twice",
