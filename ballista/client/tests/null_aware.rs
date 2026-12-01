@@ -72,6 +72,12 @@ mod null_aware {
 
     const QUERY: &str = "select a from t1 where a not in (select b from t2) order by a";
 
+    /// The same predicate over a subquery the NOT IN rewrite refuses, because a
+    /// limit can keep different rows on each read. The limit keeps every row,
+    /// so the expected answer is the same as for [`QUERY`].
+    const LIMITED_QUERY: &str =
+        "select a from t1 where a not in (select b from t2 limit 100) order by a";
+
     async fn run_case(case: &str, t2_has_null: bool) {
         let dir = std::env::temp_dir().join(format!("ballista_null_aware_{case}"));
         let _ = fs::remove_dir_all(&dir);
@@ -82,56 +88,69 @@ mod null_aware {
             SessionConfig::new().with_target_partitions(4),
         );
         register(&df_ctx, &dir).await;
-        let df_batches = df_ctx.sql(QUERY).await.unwrap().collect().await.unwrap();
-        let expected = pretty_format_batches(&df_batches).unwrap().to_string();
-
         let mut mismatches = vec![];
-        // "default" exercises the NOT IN logical rewrite under Ballista's
-        // stock configuration (sort-merge joins): the rewrite removes the
-        // subquery before decorrelation, so no null-aware join is planned at
-        // all. "prefer_hash_join" and "aqe" exercise the rewrite under the
-        // hash-join planning paths. "rewrite_disabled" turns the rewrite off
-        // with hash joins preferred, covering the fallback path where the
-        // null-aware join survives and is lowered to a single task.
-        for variant in ["default", "prefer_hash_join", "aqe", "rewrite_disabled"] {
-            let ctx = SessionContext::standalone().await.unwrap();
-            if variant == "aqe" {
-                ctx.sql("SET ballista.planner.adaptive.enabled = true")
-                    .await
-                    .unwrap()
-                    .collect()
-                    .await
-                    .unwrap();
-            }
-            if variant != "default" {
-                ctx.sql("SET datafusion.optimizer.prefer_hash_join = true")
-                    .await
-                    .unwrap()
-                    .collect()
-                    .await
-                    .unwrap();
-            }
-            if variant == "rewrite_disabled" {
-                ctx.sql("SET ballista.optimizer.not_in_subquery_rewrite = false")
-                    .await
-                    .unwrap()
-                    .collect()
-                    .await
-                    .unwrap();
-            }
-            register(&ctx, &dir).await;
+        for query in [QUERY, LIMITED_QUERY] {
+            let df_batches = df_ctx.sql(query).await.unwrap().collect().await.unwrap();
+            let expected = pretty_format_batches(&df_batches).unwrap().to_string();
 
-            match ctx.sql(QUERY).await.unwrap().collect().await {
-                Ok(batches) => {
-                    let actual = pretty_format_batches(&batches).unwrap().to_string();
-                    if actual.trim() != expected.trim() {
-                        mismatches.push(format!(
-                            "[{case}/{variant}] expected:\n{expected}\nactual:\n{actual}"
-                        ));
-                    }
+            // "default" exercises the NOT IN logical rewrite under Ballista's
+            // stock configuration (sort-merge joins): the rewrite removes the
+            // subquery before decorrelation, so no null-aware join is planned at
+            // all. "prefer_hash_join" and "aqe" exercise the rewrite under the
+            // hash-join planning paths. "rewrite_disabled" turns the rewrite off
+            // with hash joins preferred, covering the fallback path where the
+            // null-aware join survives and is lowered to a single task.
+            // "rewrite_disabled_sort_merge" does the same under the stock
+            // configuration, where a null-aware join must still be planned as a
+            // hash join rather than a sort-merge join. LIMITED_QUERY takes the same
+            // fallback in every variant.
+            for variant in [
+                "default",
+                "prefer_hash_join",
+                "aqe",
+                "rewrite_disabled",
+                "rewrite_disabled_sort_merge",
+            ] {
+                let ctx = SessionContext::standalone().await.unwrap();
+                if variant == "aqe" {
+                    ctx.sql("SET ballista.planner.adaptive.enabled = true")
+                        .await
+                        .unwrap()
+                        .collect()
+                        .await
+                        .unwrap();
                 }
-                Err(error) => {
-                    mismatches.push(format!("[{case}/{variant}] failed: {error}"));
+                if variant != "default" && variant != "rewrite_disabled_sort_merge" {
+                    ctx.sql("SET datafusion.optimizer.prefer_hash_join = true")
+                        .await
+                        .unwrap()
+                        .collect()
+                        .await
+                        .unwrap();
+                }
+                if variant.starts_with("rewrite_disabled") {
+                    ctx.sql("SET ballista.optimizer.not_in_subquery_rewrite = false")
+                        .await
+                        .unwrap()
+                        .collect()
+                        .await
+                        .unwrap();
+                }
+                register(&ctx, &dir).await;
+
+                match ctx.sql(query).await.unwrap().collect().await {
+                    Ok(batches) => {
+                        let actual = pretty_format_batches(&batches).unwrap().to_string();
+                        if actual.trim() != expected.trim() {
+                            mismatches.push(format!(
+                            "[{case}/{variant}] {query}\nexpected:\n{expected}\nactual:\n{actual}"
+                        ));
+                        }
+                    }
+                    Err(error) => {
+                        mismatches
+                            .push(format!("[{case}/{variant}] {query} failed: {error}"));
+                    }
                 }
             }
         }

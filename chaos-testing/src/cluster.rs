@@ -56,26 +56,25 @@ fn open_log(path: &Path) -> std::io::Result<File> {
 
 /// Locate a binary built by this crate.
 ///
-/// The profile directory is taken from the running test executable
-/// (`<target>/<profile>/deps/<test>`) rather than inferred from the profile's
-/// settings. Inferring it from `cfg!(debug_assertions)` only works for the
-/// stock `dev` and `release` profiles: CI builds under `--profile ci`, which
-/// inherits `dev` but turns debug assertions off, so the binaries land in
-/// `target/ci/` while the inference points at `target/release/`. Deriving the
-/// directory from `current_exe` is correct for any profile and honours
-/// `CARGO_TARGET_DIR` for free.
+/// Binaries land in `<target>/<profile>/`, while the test executable sits
+/// somewhere below that directory: in `deps/`, or deeper under Cargo's
+/// per-package build directory. So the binary is looked up in each ancestor of
+/// the test executable, which finds it for any profile and either layout, and
+/// honours `CARGO_TARGET_DIR`.
 fn binary(name: &str) -> PathBuf {
-    let mut path = std::env::current_exe().expect("locate the test executable");
-    path.pop(); // deps/
-    path.pop(); // <target>/<profile>/
-    path.push(name);
-    assert!(
-        path.exists(),
-        "{} not found at {}. Run `cargo build -p ballista-chaos --bins` first.",
-        name,
-        path.display()
-    );
-    path
+    let exe = std::env::current_exe().expect("locate the test executable");
+    let file_name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    exe.ancestors()
+        .skip(1)
+        .map(|dir| dir.join(&file_name))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| {
+            panic!(
+                "{name} not found in any ancestor of {}. \
+                 Run `cargo build -p ballista-chaos --bins` first.",
+                exe.display()
+            )
+        })
 }
 
 /// One supervised executor process.
