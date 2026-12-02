@@ -40,7 +40,9 @@ use datafusion::physical_optimizer::ensure_requirements::EnsureRequirements;
 use datafusion::physical_plan::StatisticsArgs;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::empty::EmptyExec;
-use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+use datafusion::physical_plan::joins::{
+    CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode,
+};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
@@ -676,12 +678,15 @@ impl DefaultDistributedPlanner {
 /// that is the property the union's index arithmetic relies on. The second
 /// question is put to the real rewriter rather than to a list of operators, so
 /// it stays correct as the rewriter's handling of collapses, broadcast readers
-/// and leaf types evolves.
+/// and leaf types evolves. Rewrites that happen after stage planning, which
+/// the rewriter cannot see yet, are guarded by operator type.
 fn can_stay_inline(plan: &Arc<dyn ExecutionPlan>) -> bool {
     if plan.is::<UnresolvedShuffleExec>() {
         return true;
     }
-    !holds_a_broadcast(plan) && restricts_to_nothing(plan)
+    !holds_a_broadcast(plan)
+        && !holds_a_swappable_join(plan)
+        && restricts_to_nothing(plan)
 }
 
 /// Whether per-task restriction can reduce `plan` to zero partitions. An empty
@@ -713,6 +718,31 @@ fn holds_a_broadcast(plan: &Arc<dyn ExecutionPlan>) -> bool {
             .downcast_ref::<HashJoinExec>()
             .is_some_and(|j| *j.partition_mode() == PartitionMode::CollectLeft);
     here || plan.children().iter().any(|c| holds_a_broadcast(c))
+}
+
+/// Whether `plan` contains a nested-loop or cross join whose inputs, once
+/// swapped, would stop the branch restricting to nothing.
+///
+/// Such a join reads its left input whole and restricts its right input.
+/// `JoinSelection` runs again on the resolved stage plan and can swap the two
+/// inputs when the right one has at most one partition and the left one is the
+/// larger. The left input then becomes the probe side; when it does not
+/// restrict to nothing (a `CoalescePartitionsExec` over a shuffle, say), every
+/// task of the union's stage would also run the branch, so task building
+/// refuses it. A join whose right input has several partitions is never
+/// swapped.
+fn holds_a_swappable_join(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    let inputs = if let Some(join) = plan.downcast_ref::<NestedLoopJoinExec>() {
+        Some((join.left(), join.right()))
+    } else {
+        plan.downcast_ref::<CrossJoinExec>()
+            .map(|join| (join.left(), join.right()))
+    };
+    let here = inputs.is_some_and(|(left, right)| {
+        right.properties().output_partitioning().partition_count() <= 1
+            && !restricts_to_nothing(left)
+    });
+    here || plan.children().iter().any(|c| holds_a_swappable_join(c))
 }
 
 fn create_unresolved_shuffle(
@@ -985,7 +1015,7 @@ pub(crate) fn create_shuffle_writer_with_config(
 
 #[cfg(test)]
 mod test {
-    use super::{can_stay_inline, holds_a_broadcast};
+    use super::{can_stay_inline, holds_a_broadcast, restricts_to_nothing};
     use crate::planner::{DefaultDistributedPlanner, DistributedPlanner};
     use crate::test_utils::{datafusion_test_context, scan_with_file_groups};
     use ballista_core::assert_plan;
@@ -1104,6 +1134,111 @@ mod test {
             holds_a_broadcast(&buried),
             "the guard must search the branch, not just its root"
         );
+    }
+
+    /// A nested-loop or cross join over a collapse and a one-partition scan
+    /// restricts away as planned, but the swap `JoinSelection` can make once
+    /// the stage resolves makes the collapse its probe side, which does not.
+    /// So the branch, wherever the join sits in it, needs its own stage.
+    #[test]
+    fn a_union_branch_with_a_swappable_join_needs_its_own_stage() {
+        use datafusion::common::JoinType;
+        use datafusion::physical_plan::joins::{CrossJoinExec, NestedLoopJoinExec};
+        use datafusion::physical_plan::projection::ProjectionExec;
+
+        let collapse = || -> Arc<dyn ExecutionPlan> {
+            Arc::new(CoalescePartitionsExec::new(scan_with_file_groups(4)))
+        };
+        let nested_loop = NestedLoopJoinExec::try_new(
+            collapse(),
+            scan_with_file_groups(1),
+            None,
+            &JoinType::Left,
+            None,
+        )
+        .unwrap();
+        let cross = CrossJoinExec::new(collapse(), scan_with_file_groups(1));
+        let swapped: [Arc<dyn ExecutionPlan>; 2] = [
+            nested_loop.swap_inputs().unwrap(),
+            cross.swap_inputs().unwrap(),
+        ];
+        for (join, swapped) in [
+            Arc::new(nested_loop) as Arc<dyn ExecutionPlan>,
+            Arc::new(cross),
+        ]
+        .into_iter()
+        .zip(swapped)
+        {
+            assert!(restricts_to_nothing(&join), "{}", join.name());
+            assert!(!restricts_to_nothing(&swapped), "{}", join.name());
+            // Under a projection, as SQL plans it.
+            let branch: Arc<dyn ExecutionPlan> = Arc::new(
+                ProjectionExec::try_new(
+                    vec![(
+                        datafusion::physical_expr::expressions::col("a", &join.schema())
+                            .unwrap(),
+                        "a".to_string(),
+                    )],
+                    join,
+                )
+                .unwrap(),
+            );
+            assert!(!can_stay_inline(&branch), "{}", branch.name());
+        }
+    }
+
+    /// `JoinSelection` never swaps a join whose right input has several
+    /// partitions, so such a branch stays in the union's stage.
+    #[test]
+    fn a_union_branch_with_a_multi_partition_probe_join_stays_inline() {
+        use datafusion::common::JoinType;
+        use datafusion::physical_plan::joins::{CrossJoinExec, NestedLoopJoinExec};
+
+        let collapse = || -> Arc<dyn ExecutionPlan> {
+            Arc::new(CoalescePartitionsExec::new(scan_with_file_groups(4)))
+        };
+        let nested_loop: Arc<dyn ExecutionPlan> = Arc::new(
+            NestedLoopJoinExec::try_new(
+                collapse(),
+                scan_with_file_groups(4),
+                None,
+                &JoinType::Left,
+                None,
+            )
+            .unwrap(),
+        );
+        let cross: Arc<dyn ExecutionPlan> =
+            Arc::new(CrossJoinExec::new(collapse(), scan_with_file_groups(4)));
+        for branch in [nested_loop, cross] {
+            assert!(can_stay_inline(&branch), "{}", branch.name());
+        }
+    }
+
+    /// A join of two one-partition scans can be swapped, but either way its
+    /// probe side is a scan that restricts away, so the branch stays in the
+    /// union's stage.
+    #[test]
+    fn a_union_branch_with_a_join_of_one_partition_scans_stays_inline() {
+        use datafusion::common::JoinType;
+        use datafusion::physical_plan::joins::{CrossJoinExec, NestedLoopJoinExec};
+
+        let nested_loop: Arc<dyn ExecutionPlan> = Arc::new(
+            NestedLoopJoinExec::try_new(
+                scan_with_file_groups(1),
+                scan_with_file_groups(1),
+                None,
+                &JoinType::Left,
+                None,
+            )
+            .unwrap(),
+        );
+        let cross: Arc<dyn ExecutionPlan> = Arc::new(CrossJoinExec::new(
+            scan_with_file_groups(1),
+            scan_with_file_groups(1),
+        ));
+        for branch in [nested_loop, cross] {
+            assert!(can_stay_inline(&branch), "{}", branch.name());
+        }
     }
 
     macro_rules! downcast_exec {
