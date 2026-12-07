@@ -38,7 +38,7 @@
 
 use ballista_core::execution_plans::plan_algebra::as_partition_sliceable;
 use ballista_core::execution_plans::{RangeShuffleReaderExec, ShuffleReaderExec};
-use datafusion::common::internal_err;
+use datafusion::common::{internal_err, plan_err};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::physical_plan::{
     FileGroup, FileScanConfig, FileScanConfigBuilder,
@@ -116,7 +116,11 @@ fn restrict(
             .into_iter()
             .cloned()
             .zip(per_child)
-            .map(|(child, sub)| restrict(child, &sub, false))
+            .map(|(child, sub)| {
+                let restricted = restrict(child, &sub, false)?;
+                ensure_branch_restricted(&restricted, &sub)?;
+                Ok(restricted)
+            })
             .collect::<Result<Vec<_>>>()?;
         return replace_children_if_necessary(plan, new_children);
     }
@@ -131,6 +135,32 @@ fn restrict(
         .map(|(child, collect)| restrict(child, partitions, collect))
         .collect::<Result<Vec<_>>>()?;
     replace_children_if_necessary(plan, new_children)
+}
+
+/// Check that a restricted `UnionExec` branch has one partition for each of
+/// `partitions`. The executor runs every partition of the task's plan, so a
+/// branch that keeps partitions the task wasn't given would run them in this
+/// task too, returning rows another task returns as well.
+///
+/// The static planner gives such a branch a stage of its own (see
+/// `can_stay_inline` in the planner). The adaptive planner does not, so under
+/// it such a branch fails the query when the union's stage runs as several
+/// tasks: the task is refused rather than let it return rows twice.
+fn ensure_branch_restricted(
+    branch: &Arc<dyn ExecutionPlan>,
+    partitions: &[usize],
+) -> Result<()> {
+    let count = branch.properties().output_partitioning().partition_count();
+    if count == partitions.len() {
+        return Ok(());
+    }
+    plan_err!(
+        "cannot restrict a `UnionExec` branch to partitions {partitions:?}: its \
+         `{}` keeps a partition count of {count}, so the task would also run \
+         partitions another task owns. The planner should have given this branch \
+         a stage of its own.",
+        branch.name()
+    )
 }
 
 /// Bucket each parent partition of a `UnionExec` into its owning child's
@@ -434,6 +464,32 @@ mod tests {
             file_id: None,
             is_sort_shuffle: false,
         }
+    }
+
+    /// The planner gives a branch that keeps its partitions a stage of its own.
+    /// Should a task get only part of a union with one anyway, restriction
+    /// refuses it rather than let the branch return its rows in every task.
+    #[test]
+    fn a_union_branch_that_keeps_its_partitions_is_refused() {
+        use crate::test_utils::scan_with_file_groups;
+
+        // Partition 0 is the coalesce's, 1-2 the scan's.
+        let union: Arc<dyn ExecutionPlan> = UnionExec::try_new(vec![
+            Arc::new(CoalescePartitionsExec::new(scan_with_file_groups(2))),
+            scan_with_file_groups(2),
+        ])
+        .unwrap();
+
+        let error = restrict_plan_to_partitions(union, &[1])
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "Error during planning: cannot restrict a `UnionExec` branch to \
+             partitions []: its `CoalescePartitionsExec` keeps a partition count of \
+             1, so the task would also run partitions another task owns. The \
+             planner should have given this branch a stage of its own."
+        );
     }
 
     /// A `ShuffleReaderExec` over `n` single-location partitions.
