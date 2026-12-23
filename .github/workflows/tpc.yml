@@ -74,7 +74,7 @@ jobs:
       tpcds: ${{ steps.compute.outputs.tpcds }}
       warm_cache: ${{ steps.compute.outputs.warm_cache }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Need history to diff the queue entry and the push against their base.
           fetch-depth: 0
@@ -174,7 +174,7 @@ jobs:
       matrix:
         shared-key: [ "tpch-sf10", "tpcds-sf1" ]
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
 

@@ -95,6 +95,9 @@ eliminate_empty}.rs`, dead `executor/src/client_pool.rs`, stale
 `.pending-snap` snapshots); and re-adopted the clobbered upstream features
 listed below. `take.yml`/`stale.yml` (ASF probot configs) stay deleted.
 
+Every `uses:` in `.github/` is pinned to a full commit SHA, which this repository's
+Actions policy requires. Upstream uses tags for some, so pin new ones when merging.
+
 ## Status legend for the inventory
 
 | Column | Meaning |

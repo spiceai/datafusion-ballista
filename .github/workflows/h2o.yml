@@ -68,7 +68,7 @@ jobs:
     # well under the 6-hour default so a hang frees the runner instead.
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
 
@@ -137,7 +137,7 @@ jobs:
         # `!success()` rather than `failure()` so timed-out and cancelled runs
         # still surface their logs.
         if: ${{ !success() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: h2o-window-small-cluster-logs
           retention-days: 14
