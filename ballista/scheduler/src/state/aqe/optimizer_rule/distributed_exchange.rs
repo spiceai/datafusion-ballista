@@ -16,11 +16,13 @@
 // under the License.
 
 use crate::physical_optimizer::join_selection::collect_left_broadcast_safe;
+use crate::state::aqe::adapter::BallistaAdapter;
 use crate::state::aqe::execution_plan::{AdaptiveDatafusionExec, ExchangeExec};
+use crate::state::task_builder::branch_splits;
 use ballista_core::config::BallistaConfig;
 use ballista_core::execution_plans::{
-    OrderedRangeRepartitionExec, RangeFilterExec, UnorderedRangeRepartitionExec,
-    preserves_partitioning,
+    OrderedRangeRepartitionExec, PartitionIdRepartitionExec, RangeFilterExec,
+    UnorderedRangeRepartitionExec, preserves_partitioning,
 };
 use datafusion::common::plan_err;
 use datafusion::common::stats::Precision;
@@ -33,6 +35,7 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions, execution_plan,
 };
@@ -60,6 +63,15 @@ impl DistributedExchangeRule {
         execution_plan: Arc<dyn ExecutionPlan>,
         config: &datafusion::config::ConfigOptions,
     ) -> datafusion::error::Result<Transformed<Arc<dyn ExecutionPlan>>> {
+        if execution_plan.is::<PartitionIdRepartitionExec>() {
+            return plan_err!(
+                "PartitionIdRepartitionExec is not supported by the adaptive query \
+                 planner, which can coalesce or re-plan the partitions it fills; plan \
+                 with the static planner instead (set \
+                 ballista.planner.adaptive.enabled=false)"
+            );
+        }
+
         // DataFusion's null-aware hash join coordinates visited rows and
         // probe-side NULL state with in-process atomics, and a nested-loop join
         // tracks matched build rows the same way. Such a join running once per
@@ -74,7 +86,7 @@ impl DistributedExchangeRule {
         {
             let left = Arc::clone(left);
             let right = Arc::clone(right);
-            let right = if right.downcast_ref::<ExchangeExec>().is_none()
+            let right = if !is_stage_boundary(&right)
                 && !matches!(nearest_exchange_status(&right), ExchangeStatus::Unresolved)
                 && !is_inlinable_scan_pipeline(&right, broadcast_threshold_bytes(config))?
             {
@@ -96,7 +108,7 @@ impl DistributedExchangeRule {
 
         if let Some(coalesce) = execution_plan.downcast_ref::<CoalescePartitionsExec>() {
             let input = coalesce.input();
-            if input.downcast_ref::<ExchangeExec>().is_none()
+            if !is_stage_boundary(input)
                 && !matches!(nearest_exchange_status(input), ExchangeStatus::Unresolved)
                 && !is_inlinable_scan_pipeline(input, broadcast_threshold_bytes(config))?
             {
@@ -174,10 +186,53 @@ impl DistributedExchangeRule {
                             execution_plan.name()
                         );
                     }
+                    if execution_plan.is::<UnionExec>() {
+                        return self.stage_unsplittable_branches(execution_plan);
+                    }
                 }
             }
         }
         Ok(Transformed::no(execution_plan))
+    }
+
+    /// Give each branch of `union` that a task can't run its share of a stage
+    /// of its own, as the static planner does (`can_stay_inline`).
+    ///
+    /// A task running some of the union's partitions restricts every other
+    /// branch to none. A branch that keeps a partition anyway, such as one
+    /// that merges its input through a `SortExec` or a global aggregate, would
+    /// run whole in every task, and restriction refuses such a task. Behind
+    /// an exchange the branch is a shuffle reader, which restricts cleanly, and
+    /// the merge runs once.
+    ///
+    /// A branch is judged as the stage's tasks would run it, its exchanges
+    /// replaced by readers, so one over an exchange that hasn't run is left
+    /// for a later pass: the union's stage can't start before then.
+    fn stage_unsplittable_branches(
+        &self,
+        union: Arc<dyn ExecutionPlan>,
+    ) -> datafusion::error::Result<Transformed<Arc<dyn ExecutionPlan>>> {
+        let mut branches: Vec<_> = union.children().into_iter().cloned().collect();
+        let mut staged = false;
+        for branch in &mut branches {
+            if matches!(nearest_exchange_status(branch), ExchangeStatus::Unresolved)
+                || branch_splits(&BallistaAdapter::with_readers(Arc::clone(branch))?)
+            {
+                continue;
+            }
+            let id = self
+                .plan_id_generator
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            *branch = Arc::new(ExchangeExec::new(Arc::clone(branch), None, id));
+            staged = true;
+        }
+        if !staged {
+            return Ok(Transformed::no(union));
+        }
+        Ok(Transformed::yes(union.replace_children(
+            branches,
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )?))
     }
 }
 
@@ -350,7 +405,9 @@ impl PhysicalOptimizerRule for DistributedExchangeRule {
 /// True when `node` is (or transparently sits on) a stage boundary.
 /// `RangeFilterExec` counts because we chose not to fold range-filtering
 /// into `ShuffleReader`/`ExchangeExec` — the operator is part of the
-/// boundary shape by design.
+/// boundary shape by design. So does a `UnionExec` of boundaries, such as one
+/// whose branches each got a stage of their own: a stage of it alone would
+/// only copy its readers' rows into another shuffle.
 fn is_stage_boundary(node: &Arc<dyn ExecutionPlan>) -> bool {
     if node.is::<ExchangeExec>() {
         return true;
@@ -360,7 +417,7 @@ fn is_stage_boundary(node: &Arc<dyn ExecutionPlan>) -> bool {
     {
         return child.is::<ExchangeExec>();
     }
-    false
+    node.is::<UnionExec>() && node.children().into_iter().all(is_stage_boundary)
 }
 
 /// Scans the subtree for the nearest `ExchangeExec` in each path and returns the
@@ -398,6 +455,8 @@ fn nearest_exchange_status(plan: &Arc<dyn ExecutionPlan>) -> ExchangeStatus {
 mod tests {
     use super::*;
     use crate::state::aqe::execution_plan::{AdaptiveDatafusionExec, ExchangeExec};
+    use crate::state::aqe::test::unknown_statistics_exec;
+    use crate::test_utils::sorted_into_one_partition;
     use ballista_core::assert_plan;
     use ballista_core::execution_plans::{
         RuntimeStatsExec, UnorderedRangeRepartitionExec,
@@ -406,7 +465,6 @@ mod tests {
     use datafusion::arrow::compute::SortOptions;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::common::ScalarValue;
-    use datafusion::common::{ColumnStatistics, Statistics};
     use datafusion::config::ConfigOptions;
     use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::logical_expr::Operator;
@@ -421,17 +479,14 @@ mod tests {
     use datafusion::physical_plan::filter::FilterExec;
     use datafusion::physical_plan::repartition::RepartitionExec;
     use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
-    use datafusion::physical_plan::test::exec::StatisticsExec;
     use std::sync::Arc;
 
     fn leaf_exec() -> Arc<dyn ExecutionPlan> {
-        let schema = Schema::new(vec![Field::new("a", DataType::Int32, true)]);
-        let stats = Statistics {
-            num_rows: Default::default(),
-            total_byte_size: Default::default(),
-            column_statistics: vec![ColumnStatistics::new_unknown()],
-        };
-        Arc::new(StatisticsExec::new(stats, schema))
+        unknown_statistics_exec(&Schema::new(vec![Field::new(
+            "a",
+            DataType::Int32,
+            true,
+        )]))
     }
 
     fn config() -> ConfigOptions {
@@ -446,6 +501,28 @@ mod tests {
         let exchange = ExchangeExec::new(input, None, 0);
         exchange.resolve_shuffle_partitions(vec![]);
         Arc::new(exchange)
+    }
+
+    /// An exchange over `input` whose stage, `stage_id`, has run.
+    fn exchange_that_ran(
+        input: Arc<dyn ExecutionPlan>,
+        plan_id: usize,
+        stage_id: usize,
+    ) -> Arc<dyn ExecutionPlan> {
+        let exchange = ExchangeExec::new(input, None, plan_id);
+        exchange.set_stage_id(stage_id);
+        exchange.resolve_shuffle_partitions(vec![vec![]]);
+        Arc::new(exchange)
+    }
+
+    /// A union of two sorted branches whose stages have run, as
+    /// `DistributedExchangeRule` leaves it once their stages finish.
+    fn union_of_branches_that_ran() -> Arc<dyn ExecutionPlan> {
+        UnionExec::try_new(vec![
+            exchange_that_ran(sorted_into_one_partition(scan_exec()), 10, 1),
+            exchange_that_ran(sorted_into_one_partition(scan_exec()), 11, 2),
+        ])
+        .unwrap()
     }
 
     fn sort_preserving_merge(input: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
@@ -975,6 +1052,107 @@ mod tests {
         );
     }
 
+    // --- UnionExec ---
+
+    /// A union branch that merges its input into one partition gets a stage
+    /// of its own, once any exchange under it has run. Branches a task can run
+    /// a share of, a stage's reader among them, stay in the union's stage.
+    #[test]
+    fn union_stages_a_branch_that_cannot_be_split() {
+        let union: Arc<dyn ExecutionPlan> = UnionExec::try_new(vec![
+            scan_exec(),
+            sorted_into_one_partition(scan_exec()),
+            sorted_into_one_partition(Arc::new(ExchangeExec::new(scan_exec(), None, 10))),
+            exchange_that_ran(leaf_exec(), 11, 1),
+        ])
+        .unwrap();
+
+        let rule = DistributedExchangeRule::new(Arc::new(AtomicUsize::new(100)));
+        let result = rule.optimize(union, &config()).unwrap();
+
+        assert_plan!(result.as_ref(), @ r"
+        AdaptiveDatafusionExec: is_final=false, plan_id=101, stage_id=pending, stage_resolved=false
+          UnionExec
+            DataSourceExec: partitions=1, partition_sizes=[1]
+            ExchangeExec: partitioning=None, plan_id=100, stage_id=pending, stage_resolved=false
+              SortExec: expr=[a@0 ASC], preserve_partitioning=[false]
+                DataSourceExec: partitions=1, partition_sizes=[1]
+            SortExec: expr=[a@0 ASC], preserve_partitioning=[false]
+              ExchangeExec: partitioning=None, plan_id=10, stage_id=pending, stage_resolved=false
+                DataSourceExec: partitions=1, partition_sizes=[1]
+            ExchangeExec: partitioning=None, plan_id=11, stage_id=1, stage_resolved=true
+              StatisticsExec: col_count=1, row_count=Absent
+        ");
+    }
+
+    /// A coalesce over a union whose branches each have a stage of their own
+    /// reads their readers in its own stage, with no stage between that would
+    /// only copy their rows.
+    #[test]
+    fn coalesce_reads_a_union_of_staged_branches_directly() {
+        let coalesce =
+            Arc::new(CoalescePartitionsExec::new(union_of_branches_that_ran()));
+
+        let result = DistributedExchangeRule::default()
+            .optimize(coalesce, &config())
+            .unwrap();
+
+        assert_plan!(result.as_ref(), @ r"
+        AdaptiveDatafusionExec: is_final=false, plan_id=0, stage_id=pending, stage_resolved=false
+          CoalescePartitionsExec
+            UnionExec
+              ExchangeExec: partitioning=None, plan_id=10, stage_id=1, stage_resolved=true
+                SortExec: expr=[a@0 ASC], preserve_partitioning=[false]
+                  DataSourceExec: partitions=1, partition_sizes=[1]
+              ExchangeExec: partitioning=None, plan_id=11, stage_id=2, stage_resolved=true
+                SortExec: expr=[a@0 ASC], preserve_partitioning=[false]
+                  DataSourceExec: partitions=1, partition_sizes=[1]
+        ");
+    }
+
+    /// A null-aware join's probe side, a union whose branches each have a
+    /// stage of their own, is coalesced in the join's stage, with no stage
+    /// between that would only copy their rows.
+    #[test]
+    fn null_aware_probe_reads_a_union_of_staged_branches_directly() {
+        use datafusion::common::{JoinType, NullEquality};
+
+        let join = Arc::new(
+            HashJoinExec::try_new(
+                leaf_exec(),
+                union_of_branches_that_ran(),
+                vec![(
+                    Arc::new(Column::new("a", 0)) as _,
+                    Arc::new(Column::new("a", 0)) as _,
+                )],
+                None,
+                &JoinType::LeftAnti,
+                None,
+                PartitionMode::CollectLeft,
+                NullEquality::NullEqualsNothing,
+                true,
+            )
+            .unwrap(),
+        );
+
+        let rule = DistributedExchangeRule::default();
+        let result = rule.optimize(join, &config()).unwrap();
+
+        assert_plan!(result.as_ref(), @ r"
+        AdaptiveDatafusionExec: is_final=false, plan_id=0, stage_id=pending, stage_resolved=false
+          HashJoinExec: mode=CollectLeft, join_type=LeftAnti, accumulator=MinMaxLeftAccumulator, on=[(a@0, a@0)], null_aware
+            StatisticsExec: col_count=1, row_count=Absent
+            CoalescePartitionsExec
+              UnionExec
+                ExchangeExec: partitioning=None, plan_id=10, stage_id=1, stage_resolved=true
+                  SortExec: expr=[a@0 ASC], preserve_partitioning=[false]
+                    DataSourceExec: partitions=1, partition_sizes=[1]
+                ExchangeExec: partitioning=None, plan_id=11, stage_id=2, stage_resolved=true
+                  SortExec: expr=[a@0 ASC], preserve_partitioning=[false]
+                    DataSourceExec: partitions=1, partition_sizes=[1]
+        ");
+    }
+
     // --- optimize() root wrapping ---
 
     #[test]
@@ -1131,13 +1309,11 @@ mod tests {
 
     fn float_leaf_exec() -> Arc<dyn ExecutionPlan> {
         // URRE routing today requires Float64 non-nullable.
-        let schema = Schema::new(vec![Field::new("v", DataType::Float64, false)]);
-        let stats = Statistics {
-            num_rows: Default::default(),
-            total_byte_size: Default::default(),
-            column_statistics: vec![ColumnStatistics::new_unknown()],
-        };
-        Arc::new(StatisticsExec::new(stats, schema))
+        unknown_statistics_exec(&Schema::new(vec![Field::new(
+            "v",
+            DataType::Float64,
+            false,
+        )]))
     }
 
     fn stats_over_urre_over_leaf() -> Arc<dyn ExecutionPlan> {
@@ -1315,15 +1491,7 @@ mod tests {
             Field::new("v", DataType::Float64, false),
             Field::new("tag", DataType::Float64, false),
         ]);
-        let stats = Statistics {
-            num_rows: Default::default(),
-            total_byte_size: Default::default(),
-            column_statistics: vec![
-                ColumnStatistics::new_unknown(),
-                ColumnStatistics::new_unknown(),
-            ],
-        };
-        let leaf: Arc<dyn ExecutionPlan> = Arc::new(StatisticsExec::new(stats, schema));
+        let leaf = unknown_statistics_exec(&schema);
         let sort_expr = PhysicalSortExpr {
             expr: Arc::new(Column::new("v", 0)),
             options: SortOptions {
@@ -1350,6 +1518,27 @@ mod tests {
             "unexpected error: {err}"
         );
         assert!(err.contains("ProjectionExec"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn partition_id_repartition_is_refused() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("v", DataType::Int32, true),
+            Field::new("pid", DataType::Int32, false),
+        ]));
+        let source = MemorySourceConfig::try_new_exec(&[vec![]], schema, None).unwrap();
+        let plan: Arc<dyn ExecutionPlan> =
+            Arc::new(PartitionIdRepartitionExec::try_new(source, 1, 4).unwrap());
+
+        let err = DistributedExchangeRule::default()
+            .optimize(plan, &config())
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            err.contains("not supported by the adaptive query planner"),
+            "unexpected error: {err}"
+        );
     }
 }
 

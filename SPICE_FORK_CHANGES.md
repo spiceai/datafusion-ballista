@@ -23,12 +23,9 @@ Living inventory of intentional differences between
 [`spiceai/datafusion-ballista`](https://github.com/spiceai/datafusion-ballista)
 and [`apache/datafusion-ballista`](https://github.com/apache/datafusion-ballista).
 
-Status snapshot: **2026-07-27**. Current fork tip: `spiceai-54` at
-`f3b8c4b4` (completed [fork #64](https://github.com/spiceai/datafusion-ballista/pull/64),
-which merged upstream Ballista 54.0.0 into the Spice fork). Cross-checked against
-Apache `main` at `5dc768b6`, the
-[upstreaming audit](https://ember-reef-w54j.here.now/), and the current
-[reliability screening epic](https://github.com/apache/datafusion-ballista/issues/2158).
+Status snapshot: **2026-12-23**, for the merge of upstream Ballista `56.0.0`
+(`40a6197a`) into `spiceai-56`, which was cut from `spiceai-55` at `91d89665`.
+Rows describe the tree after that merge.
 
 ## How to use this document
 
@@ -47,18 +44,41 @@ Apache `main` at `5dc768b6`, the
 
 ## Current tip reality (important)
 
-`spiceai-54` now contains the completed upstream Ballista 54 merge. The old
-`phillip/merge-upstream-ballista-54` working branch was merged by fork #64 and
-has been deleted. Future comparisons and upgrades should start from the
-`spiceai-54` bookmark, not the pre-merge Spice 53-era tree.
-
 | Fact | Value |
 |---|---|
-| Current fork bookmark | `spiceai-54` (`f3b8c4b4`) |
-| Completed upgrade PR | [spiceai/datafusion-ballista#64](https://github.com/spiceai/datafusion-ballista/pull/64) |
-| Upstream release absorbed | Ballista `54.0.0` (`18566b9c`) |
-| Current dependency generation | DataFusion 54 / Arrow 58 |
-| Apache comparison point for this snapshot | `main` (`5dc768b6`) |
+| Fork line | `spiceai-56` (merge branch `sgrebnov/spiceai-56-patches`) |
+| Upstream release absorbed | Ballista `56.0.0` (`40a6197a`) |
+| Cut from | `spiceai-55` at `91d89665` |
+| Dependency generation | DataFusion 56 / Arrow 60.2, from the Spice forks |
+
+The fork needs the Spice DataFusion fork to build: `core/src/vcore_permit.rs`
+implements its `IoWaitHook` (spiceai/datafusion#258), which crates.io
+DataFusion doesn't have.
+
+### What the 56.0.0 merge changed in fork behavior
+
+- **Upstream fetches now stream.** `InactivityTimeoutStream` therefore starts
+  its deadline when a read waits on the network, not when the previous batch
+  arrived, so a consumer that pauses between batches doesn't fail the fetch.
+- **A pull-mode task holds one permit per vcore it is charged for**
+  (`apache#2655`), capped at the vcores the executor registered. The vcore
+  lending scope lends and takes back the whole charge
+  (`VcorePermit::with_count`).
+- **Pipelined jobs, `DataFrame::cache()` and drain on shutdown** go through the
+  fork's submission path too: `submit_job_with_id` and `recover_job` are refused
+  while the scheduler drains.
+- `record_memory_available` runs for every heartbeat, including pull mode's.
+- `ballista.planner.adaptive.enabled` stays `false` by default (upstream:
+  `true`), because an adaptive execution graph can't be persisted for
+  `recover_job`.
+
+Dropped on purpose:
+
+- The error for a missing `s3.access_key_id` / `s3.secret_access_key` in
+  `core/src/object_store.rs`. It was a revert of `apache#1584` left by the
+  53.0.0 merge, not a Spice change; upstream falls back to the environment's
+  credentials.
+- `spark-compat`, which upstream removed (`apache#2566`).
 
 ### Merge repair commits included in `spiceai-54`
 
@@ -80,9 +100,9 @@ listed below. `take.yml`/`stale.yml` (ASF probot configs) stay deleted.
 | Column | Meaning |
 |---|---|
 | Fork | Spice PR number(s) |
-| Tip | Present on `spiceai-54`? |
+| Tip | Present on the current tip? |
 | Upstream | Upstream disposition |
-| Disposition | What to do on the Ballista 54 merge / afterward |
+| Disposition | What was done at the last merge, and what to do next |
 
 ---
 
@@ -94,13 +114,13 @@ listed below. `take.yml`/`stale.yml` (ASF probot configs) stay deleted.
 |---|---|---|---|---|---|
 | Catalog + UDF stub sync | #1 #4 | present | Rejected (`apache#1333`); hook invited | `spice-only` until gRPC service-extension hook lands | `remote_catalog`, `RemoteScalarUDF` |
 | `poll_loop` readiness oneshot | #2 | present | Not upstreamed; fold into #1893 API | keep; fold when #1893 consolidates | `readiness: Option<OneShotSender<String>>` |
-| TLS + metadata interceptors | #3 | present | **Upstreamed** `apache#1400` (evolved) | `adopt-upstream` TLS config shape on merge | `server_tls_config`, interceptors |
+| TLS + metadata interceptors | #3 | present | **Upstreamed** `apache#1400` (evolved) | upstream's form taken; API-key auth of cluster RPCs is injected through the interceptors | `server_tls_config`, interceptors |
 | Executor disconnect backoff + log suppression | #6 | present | Not upstreamed | keep; P2 upstream candidate | `ExponentialBackoff` in `execution_loop` |
 | Heartbeat / push status modes | #5 | absent | Abandoned (dropped at DF51 rebase) | `abandoned` — poll_work-as-heartbeat superseded it | — |
 | `BallistaBuilder` custom object-store | #11 | present | Upstream `remote_with_state` covers most | `spice-only` / minor | `BallistaBuilder` |
-| `poll_now_notify` + `on_work_available` | #12 | present | **Open** `apache#1893` (needs rework) | keep; finish upstream PR | `poll_now_notify`, `on_work_available` |
+| `poll_now_notify` + `on_work_available` | #12 | present | **Upstreamed** `apache#1893` | upstream's form taken | `poll_now_notify`, `on_work_available` |
 | Pending-tasks lock fix | #13 | present | Spice-only instrumentation fix | `spice-only` | — |
-| External executor semaphore | #14 | present | **Upstreamed** `apache#1892` | `adopt-upstream` on next merge | `AvailableTaskSlots` |
+| External executor semaphore | #14 | present | **Upstreamed** `apache#1892` | upstream's form taken; the fork also accepts a semaphore that has no permits yet (embedders add them once ready) | `free_vcores: Option<Arc<Semaphore>>` in `poll_loop` |
 | Job-state event broadcast channel | #15 | present | Equivalent already upstream via `ClusterState::job_state_events`; `apache#1891` remains open | `adopt-upstream`; reassess whether #1891 is still needed | `JobStateEvent` broadcast |
 | Task-cancellation routing hook | #19 | present | Complementary to `apache#1903` | keep; P2 upstream | `OnCancelTasksFn` |
 | `executor_id` on `TaskInfo` + public graph | #38 #49 | present | Not upstreamed | keep; P1 upstream (merge-clobbered twice) | `executor_id` on task info / `get_job_execution_graph` |
@@ -110,12 +130,12 @@ listed below. `take.yml`/`stale.yml` (ASF probot configs) stay deleted.
 | Change | Fork | Tip | Upstream | Disposition | Sentinel |
 |---|---|---|---|---|---|
 | None task-slot after executor lost | #23 | present | **Upstreamed** `apache#1523` | parity | — |
-| Heartbeat while all slots busy | #26 | present | **Upstreamed** `apache#2159` | `adopt-upstream` on next merge | `HEARTBEAT_POLL_INTERVAL` (5s) |
+| Heartbeat while all slots busy | #26 | present | **Upstreamed** `apache#2159` | upstream's form taken | `HEARTBEAT_POLL_INTERVAL` (5s) |
 | Job-state broadcast ordering | #30 | present | Lesson for #1891 / #2037 | `spice-only` ordering detail | — |
-| Ignore stale TaskStatus for reset partitions | #53 | present | Equivalent already upstream: append-slot `task_infos` plus late-update guard | `adopt-upstream`; do not port fork patch | — |
+| Ignore stale TaskStatus for reset partitions | #53 | present | Equivalent already upstream: append-slot `task_infos` plus late-update guard | upstream's form taken | — |
 | Execution-graph serde + `recover_job` + `submit_job_with_id` | #56 | present | Design-first → `apache#2030` | keep; RFC then upstream | `recover_job`, `submit_job_with_id` |
 | Buffer task statuses across failed polls + reconcile sweep + scan/subquery ports | #57 | present | Scan/subquery upstream (`#1906`); reconciliation is the main open gap in `#2158`; status buffering still unported | reproduce the current-main revival wedge before porting reconciliation; assess buffering separately | `reconcile_running_jobs`, pending status buffer |
-| Persist terminal status before active-cache eviction | #59 | present | **Upstreamed** `apache#2037` | `adopt-upstream` on next merge | `persist_terminal_and_evict` |
+| Persist terminal status before active-cache eviction | #59 | present | **Upstreamed** `apache#2037` | upstream's form taken | `persist_terminal_and_evict` |
 | Lock hygiene (persist outside lock, DashMap-across-await, sample loop) | #60 | present | Persistence portion upstream via `#2037`; DashMap-across-await and disconnected sample-loop spin remain live | keep; next focused reliability candidate after #58 | DashMap guard / `JOB_PERSIST_TIMEOUT` |
 | Stuck-query watchdog | #39 | **lost** | Concept → `#2030` | low urgency restore or redesign | was progress-sampling loop |
 | Consistent-hash task binding restore | (restore) | present | Upstream removed policy; leans on `#1911` | keep fork-side until benchmarks justify re-proposal | consistent-hash policy |
@@ -139,7 +159,7 @@ listed below. `take.yml`/`stale.yml` (ASF probot configs) stay deleted.
 | Evict + retry on fresh connection | #61 | **replaced** by upstream `#1951` pool `discard()` + reduce-side `with_retry` | **adopted** | done | `with_retry`, `PooledClient::discard` |
 | h2 receive-window sizing | #62a | **adopted** upstream config keys (`ballista.client.initial_*_window_size`, defaults 64MB/16MB) | **Upstreamed** `#1951` | done | `BALLISTA_CLIENT_INITIAL_*_WINDOW_SIZE` |
 | `InactivityTimeoutStream` | #62b | present (wraps streams inside `BallistaClient` fetch) | Not upstreamed; protects `#1951` | keep; P1 upstream | `InactivityTimeoutStream` |
-| Unordered stream drain | #63a | **removed** — remote partitions are fully buffered (`fetch_partition_buffered`), so h2 credit never pins; reader uses upstream's ordered `try_flatten` | Superseded by `#1951` buffering | done | — |
+| Unordered stream drain | #63a | **removed** — the reader uses upstream's governor and ordered `try_flatten` | Superseded by `#1951` | done | — |
 | Transport on I/O runtime + 60s keepalive-ack | #63b | present (pool misses connect via `connect_ballista_client` on the registered transport runtime; keepalive tuning lives in `BallistaClient::try_new`) | Not upstreamed | keep; P1 upstream | `set_shuffle_transport_runtime`, `connect_ballista_client` |
 
 ### Planner / correctness / perf
@@ -151,11 +171,19 @@ listed below. `take.yml`/`stale.yml` (ASF probot configs) stay deleted.
 | TopK executor dynamic-filter re-link | #28.2 | **lost** | Propose on `#1375` | P2 | — |
 | Parquet `metadata_size_hint` round-trip workaround | #29 | present (restored on merge) | Root bug still in DF54 proto | keep; file DF fix | `fix_parquet_metadata_size_hint` in `execution_engine.rs` |
 | HashJoin dynamic-filter strip | #33 | present (upstream default) | Upstream globally disables (`enable_dynamic_filter_pushdown=false` on `54.0.0`) | `adopt-upstream` | `enable_dynamic_filter_pushdown` false in `extension.rs` |
-| Null-aware anti-join guards | #58 | present | **Open** `apache#2188` (tracks `#2187`); revised to run the hash join in one task after distributed validation. `#2193` tracks the default sort-merge path dropping null-aware semantics | keep until #2188 merges; #2193 remains P0 correctness for default planning | `null_aware` guards + tests in vendored `join_selection.rs` |
-| A union branch with a nested-loop or cross join that stage resolution can swap gets a stage of its own | #80 | present | Upstream main's `can_stay_inline` has the same gap (not yet reproduced there) | keep; propose upstream | `holds_a_swappable_join` in `planner.rs`; `client/tests/union_join_swap.rs` |
-| Task building refuses a union branch that keeps partitions the task does not own | #80 (backport) | present | **Fixed upstream** `apache#2852` (56.0.0) | `adopt-upstream`: take upstream at the 56 merge and drop the fork copy of `a_union_branch_that_keeps_its_partitions_is_refused` (same name upstream); under the adaptive planner such a branch fails the query until `apache#2914` gives it a stage of its own | `ensure_branch_restricted` in `state/task_builder.rs` |
+| Null-aware anti-join guards | #58 | present | **Upstreamed** `apache#2188`; `#2193` tracks the default sort-merge path dropping null-aware semantics | upstream's form taken; the `NOT IN` rewrite row below covers `#2193`'s case | `null_aware` guards + tests in `join_selection.rs` |
+| A union branch with a nested-loop or cross join that stage resolution can swap gets a stage of its own | #80 | present | `56.0.0`'s `can_stay_inline` has no such check | keep; propose upstream | `holds_a_swappable_join` in `planner.rs`; `client/tests/union_join_swap.rs` |
+| Task building refuses a union branch that keeps partitions the task does not own | #80 (backport) | upstreamed | **Upstreamed** `apache#2852`, `#2914` (56.0.0) | upstream's form taken; fork copy and its test dropped | `ensure_branch_restricted` in `state/task_builder.rs` |
 | `NOT IN` rewrite takes only subqueries whose rows are the same on every read | #78 | present | Upstream `NotInSubqueryRewrite` (`apache#2199`) reads the subquery twice and checks only the probe expression for volatility | keep; propose upstream | `yields_the_same_rows_each_time`, `probe_is_plain` in `core/src/optimizer.rs` |
-| Nested-loop joins that emit build rows run in one task; a null-aware anti join keeps its probe coalesce under an aggregate | #79 (backport) | present | **Fixed upstream** `apache#2848`, `#2898` (56.0.0) | `adopt-upstream`: take upstream at the 56 merge and drop the fork copies of `nested_loop_join_probe_gets_one_partition_stage`, `null_aware_join_keeps_its_probe_coalesce` and `small_big_ctx` (same names upstream); the adaptive planner also needs `#2914` for such a join in a union branch (`#2852`'s task check is #80's row above) | `probe_needs_one_task` (`distributed_exchange.rs`); `NestedLoopJoinExec` branch of `plan_query_stages_internal` (`planner.rs`); `client/tests/nested_loop_join.rs` |
+| Nested-loop joins that emit build rows run in one task; a null-aware anti join keeps its probe coalesce under an aggregate | #79 (backport) | upstreamed | **Upstreamed** `apache#2848`, `#2898` (56.0.0) | upstream's form taken; fork copies and their tests dropped | `probe_needs_one_task` (`distributed_exchange.rs`); `NestedLoopJoinExec` branch of `plan_query_stages_internal` (`planner.rs`); `client/tests/nested_loop_join.rs` |
+
+### Executor vcores and memory
+
+| Change | Fork | Tip | Upstream | Disposition | Sentinel |
+|---|---|---|---|---|---|
+| Lend a task's vcore while all of the task waits on remote I/O | #76 | present | Not upstreamed; needs `IoWaitHook` from the Spice DataFusion fork (spiceai/datafusion#258) | keep | `VcorePermit`, `carry`, `LEND_AFTER` in `core/src/vcore_permit.rs` |
+| Task memory pools draw on one executor-wide limit | #77 | present | Upstream bounds each task's pool only | keep | `TaskMemoryPool` in `executor/src/runtime_cache.rs` |
+| Buffered shuffle batches are written while the input waits | #76 | present | Not upstreamed | keep | `write_batches_blocking` in `core/src/utils.rs` |
 
 ### Observability
 
@@ -272,10 +300,8 @@ Not Spice patches — features the fork never absorbed because it skipped the
 
 | Apache issue / PR | Fork source | State |
 |---|---|---|
-| [#2188](https://github.com/apache/datafusion-ballista/pull/2188) / [#2187](https://github.com/apache/datafusion-ballista/issues/2187) | #58 | PR revised after distributed review: build is collected and probe is coalesced to one task; CI running |
 | [#2193](https://github.com/apache/datafusion-ballista/issues/2193) | Found while validating #58 | Default `prefer_hash_join=false` path selects `SortMergeJoinExec` and loses `NOT IN` null-aware semantics |
 | [#1891](https://github.com/apache/datafusion-ballista/pull/1891) | #15 | Open, but current `ClusterState::job_state_events` is already equivalent for the screened use case; reassess scope |
-| [#1893](https://github.com/apache/datafusion-ballista/pull/1893) | #12 | Open and conflicting; needs rework per review |
 | [#2158](https://github.com/apache/datafusion-ballista/issues/2158) reconciliation item | #57 | Confirm current-main wedge before implementation |
 
 ### Completed since the previous snapshot
@@ -285,6 +311,10 @@ Not Spice patches — features the fork never absorbed because it skipped the
 | [#2159](https://github.com/apache/datafusion-ballista/pull/2159) | #26 | Merged: busy executors continue heartbeating |
 | [#2037](https://github.com/apache/datafusion-ballista/pull/2037) | #59 (+ part of #60) | Merged: terminal state persists before cache eviction |
 | [#1892](https://github.com/apache/datafusion-ballista/pull/1892) | #14 | Merged: external executor semaphore |
+| [#1893](https://github.com/apache/datafusion-ballista/pull/1893) | #12 | Merged: `poll_now_notify` and `on_work_available` |
+| [#2188](https://github.com/apache/datafusion-ballista/pull/2188) | #58 | Merged: null-aware anti joins run in one task |
+| [#2848](https://github.com/apache/datafusion-ballista/pull/2848), [#2898](https://github.com/apache/datafusion-ballista/pull/2898) | #79 | Merged, in 56.0.0 |
+| [#2852](https://github.com/apache/datafusion-ballista/pull/2852), [#2914](https://github.com/apache/datafusion-ballista/pull/2914) | #80 (backported part) | Merged, in 56.0.0 |
 
 ## Structural gaps to full upstream reliance
 
@@ -332,8 +362,8 @@ first-class consumer* as a design stance.
   [#2030](https://github.com/apache/datafusion-ballista/issues/2030) HA RFC.
 - **Status**: not started as an umbrella; individual pieces tracked in the
   inventory above. `ClusterState::job_state_events` now covers the screened
-  #1891 use case; #1893 remains open and conflicting. Next step: reassess those
-  two PRs, then fold the remaining review feedback into an umbrella issue.
+  #1891 use case, and #1893 has merged. Next step: reassess #1891, then fold
+  the remaining review feedback into an umbrella issue.
 
 ### Gap 3 — Catalog/UDF sync as an extension point
 
@@ -376,19 +406,17 @@ rebuilt against our DF", never "crates.io binaries".
 
 ### Burndown order
 
-1. Land the #58 null-aware anti-join hash-planning fix in `apache#2188`
-   (tracks `#2187`), then fix the default sort-merge planning path in `#2193`.
+1. Fix the default sort-merge planning path in `#2193`.
 2. Port #60's two residual lock-hygiene fixes. In parallel, reproduce the
    #57 pull-scheduler revival wedge before proposing reconciliation; assess its
    failed-poll status buffer separately. #26/#53/#59 are now upstream and #54 is
    obsolete in upstream's current sort-shuffle path. Keep #36/#24 as lower-priority
    focused candidates and file the #29 root-cause fix in DataFusion.
-3. Reassess #1891 against the equivalent current API and rebase/rework #1893 only
-   if its wake-up latency feature is still worth carrying.
+3. Reassess #1891 against the equivalent current API.
 4. Start Gap 1 (shuffle-storage RFC) immediately — it is the long pole and
    gates the proto convergence every future merge pays for.
 5. Gap 4 benchmark next SF100 cycle (cheap, may delete a subsystem).
-6. Gap 2 umbrella proposal once #1891/#1893 conclude.
+6. Gap 2 umbrella proposal once #1891 concludes.
 
 ## Related maps
 

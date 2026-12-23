@@ -15,8 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use datafusion::common::ColumnStatistics;
 use datafusion::common::stats::Precision;
+use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::{ColumnStatistics, DataFusionError};
 use datafusion::config::ConfigOptions;
 use datafusion::physical_optimizer::aggregate_statistics::AggregateStatistics;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -31,20 +32,25 @@ use datafusion::physical_plan::metrics::{MetricValue, MetricsSet};
 use datafusion::physical_plan::{ExecutionPlan, Metric};
 use datafusion::prelude::SessionConfig;
 use log::{debug, warn};
+use std::fmt::Display;
 
+use crate::cache::is_external_stage_id;
 use ballista_core::error::{BallistaError, Result};
 use ballista_core::execution_plans::{
-    RangeShuffleWriterExec, ShuffleWriterExec, SortShuffleWriterExec, TaskRuntimeStats,
-    TaskWindowState,
+    PipelinedShuffleWriterExec, RangeShuffleWriterExec, ShuffleReaderExec,
+    ShuffleWriterExec, SortShuffleWriterExec, TaskRuntimeStats, TaskWindowState,
+    UnresolvedShuffleExec,
 };
+use ballista_core::hll::{HyperLogLog, HyperLogLogUnion};
 use ballista_core::serde::protobuf::failed_task::FailedReason;
 use ballista_core::serde::protobuf::{
     FailedTask, GraphStageInput, OperatorMetricsSet, ResultLost, RuntimeStatsReport,
-    SuccessfulTask, TaskKilled, TaskStatus, WindowStateReport, task_info,
+    SketchType, SuccessfulTask, TaskKilled, TaskStatus, WindowStateReport, task_info,
 };
 use ballista_core::serde::protobuf::{RunningTask, task_status};
 use ballista_core::serde::scheduler::PartitionLocation;
 use ballista_core::serde::{BallistaCodec, protobuf};
+use ballista_core::utils::collect_plan_metrics;
 use datafusion::prelude::SessionContext;
 use datafusion_proto::logical_plan::AsLogicalPlan;
 use datafusion_proto::physical_plan::AsExecutionPlan;
@@ -114,6 +120,17 @@ impl ExecutionStage {
             ExecutionStage::Running(stage) => stage.plan.as_ref(),
             ExecutionStage::Successful(stage) => stage.plan.as_ref(),
             ExecutionStage::Failed(stage) => stage.plan.as_ref(),
+        }
+    }
+
+    /// The stage's plan, shared.
+    pub fn plan_arc(&self) -> Arc<dyn ExecutionPlan> {
+        match self {
+            ExecutionStage::UnResolved(stage) => stage.plan.clone(),
+            ExecutionStage::Resolved(stage) => stage.plan.clone(),
+            ExecutionStage::Running(stage) => stage.plan.clone(),
+            ExecutionStage::Successful(stage) => stage.plan.clone(),
+            ExecutionStage::Failed(stage) => stage.plan.clone(),
         }
     }
 
@@ -193,6 +210,7 @@ pub struct ResolvedStage {
 /// 3. manage the stage-level combined metrics
 ///    Running stages will only be maintained in memory and will not saved to the backend storage
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct RunningStage {
     /// Stage ID
     pub stage_id: usize,
@@ -225,6 +243,13 @@ pub struct RunningStage {
     pub task_failure_numbers: Vec<usize>,
     /// Combined metrics of the already finished tasks in the stage, If it is None, no task is finished yet.
     pub stage_metrics: Option<Vec<MetricsSet>>,
+    /// How many operator metrics sets `plan` has, which is how many a task
+    /// of this stage reports. A task that reports a different number ran a
+    /// plan of a different shape and its metrics can't be merged.
+    pub plan_metrics_len: usize,
+    /// Whether a task's skipped metrics were already logged as a warning, so
+    /// that only the first skipped task of the stage warns.
+    pub skipped_metrics_warned: bool,
     /// [SessionConfig] used for this stage
     pub session_config: Arc<SessionConfig>,
     /// Per-task runtime-stats reports collected from every successful task
@@ -298,24 +323,42 @@ fn fold_output_column_stats(
         };
         num_columns
     ];
+    let mut sketches: Vec<MergedSketch> =
+        (0..num_columns).map(|_| MergedSketch::Empty).collect();
     for info in task_infos {
         let task_status::Status::Successful(task_status) = &info.task_status else {
             continue;
         };
         let mut reported = vec![false; num_columns];
+        // This task's sketch of each column, if it made one.
+        let mut task_sketches: Vec<Option<HyperLogLog>> = vec![None; num_columns];
         for col_stats in &task_status.task_column_stats {
             let column = col_stats.column as usize;
-            if let Some(slot) = output_column_stats.get_mut(column) {
-                slot.null_count = slot
-                    .null_count
-                    .add(&Precision::Exact(col_stats.null_count as usize));
-                reported[column] = true;
-            }
+            let Some(slot) = output_column_stats.get_mut(column) else {
+                continue;
+            };
+            slot.null_count = slot
+                .null_count
+                .add(&Precision::Exact(col_stats.null_count as usize));
+            reported[column] = true;
+            task_sketches[column] = col_stats
+                .sketches
+                .iter()
+                .filter(|sketch| sketch.r#type == SketchType::Hll as i32)
+                .find_map(|sketch| HyperLogLog::from_bytes(&sketch.data));
         }
         for (slot, reported) in output_column_stats.iter_mut().zip(reported) {
             if !reported {
                 slot.null_count = Precision::Absent;
             }
+        }
+        for (merged, sketch) in sketches.iter_mut().zip(task_sketches) {
+            merged.add(sketch);
+        }
+    }
+    for (slot, sketch) in output_column_stats.iter_mut().zip(sketches) {
+        if let MergedSketch::Merged(union) = sketch {
+            slot.distinct_count = Precision::Inexact(union.count());
         }
     }
     output_column_stats
@@ -774,6 +817,36 @@ impl Debug for ResolvedStage {
     }
 }
 
+/// One column's distinct-count sketches, merged over a stage's successful
+/// tasks.
+enum MergedSketch {
+    /// No successful task has been added yet.
+    Empty,
+    Merged(HyperLogLogUnion),
+    /// Some task didn't sketch the column, so the stage has no distinct count
+    /// for it.
+    Unavailable,
+}
+
+impl MergedSketch {
+    /// Folds in one more successful task's sketch of the column, `None` if
+    /// the task didn't make one.
+    fn add(&mut self, sketch: Option<HyperLogLog>) {
+        *self = match (std::mem::replace(self, Self::Unavailable), sketch) {
+            (Self::Empty, Some(sketch)) => {
+                let mut union = HyperLogLogUnion::new(sketch.precision());
+                union.update(&sketch);
+                Self::Merged(union)
+            }
+            (Self::Merged(mut union), Some(sketch)) => {
+                union.update(&sketch);
+                Self::Merged(union)
+            }
+            _ => Self::Unavailable,
+        };
+    }
+}
+
 impl RunningStage {
     /// Creates a new running stage with task tracking initialized.
     pub fn new(
@@ -795,15 +868,23 @@ impl RunningStage {
             partitions,
             output_links,
             inputs,
-            plan,
             pending: PendingPartitions::new(partitions),
             task_infos: Vec::new(),
             task_failure_numbers: vec![0; partitions],
             stage_metrics: None,
+            plan_metrics_len: collect_plan_metrics(plan.as_ref()).len(),
+            skipped_metrics_warned: false,
+            plan,
             session_config,
             runtime_stats_reports: Vec::new(),
             window_state_reports: Vec::new(),
         }
+    }
+
+    /// Replace the plan before dispatch and refresh the expected task metrics shape.
+    pub(crate) fn replace_plan(&mut self, plan: Arc<dyn ExecutionPlan>) {
+        self.plan_metrics_len = collect_plan_metrics(plan.as_ref()).len();
+        self.plan = plan;
     }
 
     /// Converts this running stage to a successful stage after all tasks complete.
@@ -813,8 +894,6 @@ impl RunningStage {
             warn!("The metrics for stage {} should not be none", self.stage_id);
             vec![]
         });
-        let output_column_stats =
-            fold_output_column_stats(self.plan.schema().fields().len(), &self.task_infos);
 
         SuccessfulStage {
             stage_id: self.stage_id,
@@ -827,8 +906,17 @@ impl RunningStage {
             stage_metrics,
             session_config: self.session_config.clone(),
             encoded_plan: Arc::new(OnceLock::new()),
-            output_column_stats,
+            output_column_stats: self.output_column_stats(),
         }
+    }
+
+    /// Per-column statistics over everything the stage's successful tasks
+    /// wrote, one entry per output-schema column. `null_count` is `Exact` only
+    /// when every successful task reported that column. `distinct_count` is an
+    /// `Inexact` estimate from the tasks' merged HLL sketches, and only set
+    /// when every successful task sketched that column.
+    pub fn output_column_stats(&self) -> Vec<ColumnStatistics> {
+        fold_output_column_stats(self.plan.schema().fields().len(), &self.task_infos)
     }
 
     /// Converts this running stage to a failed stage. Still-running tasks are recorded
@@ -1060,7 +1148,16 @@ impl RunningStage {
             }));
     }
 
-    /// update and upsert the task metrics to the stage metrics
+    /// Merges a successful task's operator metrics into the stage metrics.
+    ///
+    /// A task reports one metrics set per operator of the plan it ran. The
+    /// scheduler restricts each task's copy of the stage plan to the task's
+    /// partitions, and that can change the shape, for example by swapping an
+    /// `EmptyExec` without metrics for a stand-in source with them. Such a
+    /// task's metrics would not line up with the stage plan, so they are
+    /// skipped with an error. The check is against the stage plan, not
+    /// against the first task to report, so the tasks that match the plan
+    /// always merge.
     pub fn update_task_metrics(
         &mut self,
         task_id: usize,
@@ -1071,20 +1168,21 @@ impl RunningStage {
             return Ok(());
         }
 
+        if metrics.len() != self.plan_metrics_len {
+            return Err(BallistaError::Internal(format!(
+                "Error updating task metrics to stage {}, task {} reported {} operator metrics sets \
+                but the stage plan has {}",
+                self.stage_id,
+                task_id,
+                metrics.len(),
+                self.plan_metrics_len
+            )));
+        }
+
         let global_partitions =
             self.task_infos[task_id].global_input_partition_ids.clone();
 
         let new_metrics_set = if let Some(combined_metrics) = &mut self.stage_metrics {
-            if metrics.len() != combined_metrics.len() {
-                return Err(BallistaError::Internal(format!(
-                    "Error updating task metrics to stage {}, task metrics array size {} does not equal \
-                with the stage metrics array size {} for task {}",
-                    self.stage_id,
-                    metrics.len(),
-                    combined_metrics.len(),
-                    task_id
-                )));
-            }
             let metrics_values_array = metrics
                 .into_iter()
                 .map(|ms| Self::metrics_set_from_task_metrics(ms, &global_partitions))
@@ -1110,6 +1208,31 @@ impl RunningStage {
         self.stage_metrics = Some(new_metrics_set);
 
         Ok(())
+    }
+
+    /// Logs that `error` made `update_task_metrics` skip the metrics of
+    /// `task_id`. The first skipped task of a stage is a warning. The rest go
+    /// to the debug log, since a wide stage can skip thousands of tasks for
+    /// the same reason.
+    pub fn log_skipped_metrics(
+        &mut self,
+        job_id: impl Display,
+        task_id: usize,
+        error: &BallistaError,
+    ) {
+        if !self.skipped_metrics_warned {
+            self.skipped_metrics_warned = true;
+            warn!(
+                "Ignoring the metrics of task {task_id} in stage {} of job {job_id}: {error}. \
+                Later skipped tasks of this stage are logged at debug level",
+                self.stage_id
+            );
+        } else {
+            debug!(
+                "Ignoring the metrics of task {task_id} in stage {} of job {job_id}: {error}",
+                self.stage_id
+            );
+        }
     }
 
     /// Convert a task's operator-metrics snapshot into a `MetricsSet`, mapping
@@ -1400,6 +1523,8 @@ impl SuccessfulStage {
             // It is Ok to forget the previous task failure attempts
             task_failure_numbers: vec![0; self.partitions],
             stage_metrics,
+            plan_metrics_len: collect_plan_metrics(self.plan.as_ref()).len(),
+            skipped_metrics_warned: false,
             session_config: self.session_config.clone(),
             stage_running_time: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -1646,10 +1771,11 @@ impl Debug for FailedStage {
 /// Anything an internal `RepartitionExec` spawns is per-plan-instance
 /// machinery shared across those polls and does not become a separate
 /// scheduling unit.
-fn stage_input_partitions(plan: &Arc<dyn ExecutionPlan>) -> usize {
+pub(crate) fn stage_input_partitions(plan: &Arc<dyn ExecutionPlan>) -> usize {
     if plan.downcast_ref::<ShuffleWriterExec>().is_some()
         || plan.downcast_ref::<RangeShuffleWriterExec>().is_some()
         || plan.downcast_ref::<SortShuffleWriterExec>().is_some()
+        || plan.downcast_ref::<PipelinedShuffleWriterExec>().is_some()
     {
         plan.children()[0]
             .properties()
@@ -1659,6 +1785,162 @@ fn stage_input_partitions(plan: &Arc<dyn ExecutionPlan>) -> usize {
         plan.properties().output_partitioning().partition_count()
     }
     .max(1)
+}
+
+/// The inputs `plan` reads from outside its job, e.g. a cache read: a complete
+/// [`StageOutput`] per external [`ShuffleReaderExec`]. As stage inputs, rollback
+/// and re-resolution restore them like any other input.
+pub(crate) fn external_inputs(plan: &dyn ExecutionPlan) -> HashMap<usize, StageOutput> {
+    fn collect(plan: &dyn ExecutionPlan, inputs: &mut HashMap<usize, StageOutput>) {
+        if let Some(reader) = plan.downcast_ref::<ShuffleReaderExec>()
+            && is_external_stage_id(reader.stage_id)
+        {
+            let output = inputs.entry(reader.stage_id).or_default();
+            for (partition, locations) in reader.partition.iter().enumerate() {
+                output
+                    .partition_locations
+                    .entry(partition)
+                    .or_default()
+                    .extend(locations.iter().cloned());
+            }
+            output.complete = true;
+        }
+        for child in plan.children() {
+            collect(child.as_ref(), inputs);
+        }
+    }
+    let mut inputs = HashMap::new();
+    collect(plan, &mut inputs);
+    inputs
+}
+
+/// Whether `inputs` hold external (cache) data on `executor_id`.
+pub(crate) fn reads_external_data_on(
+    inputs: &HashMap<usize, StageOutput>,
+    executor_id: &str,
+) -> bool {
+    inputs.iter().any(|(id, output)| {
+        is_external_stage_id(*id)
+            && output
+                .partition_locations
+                .values()
+                .flatten()
+                .any(|location| location.executor_meta.id == executor_id)
+    })
+}
+
+/// The external (cache) inputs in `inputs` a failed fetch was for: those with a
+/// location on `executor_id` at the stage and partition the executor reported.
+/// The report has no job id, so one of the job's own inputs may match too.
+pub(crate) fn external_fetch_failures(
+    inputs: &HashMap<usize, StageOutput>,
+    executor_id: &str,
+    stage_id: usize,
+    partition_id: usize,
+) -> Vec<usize> {
+    let mut lost: Vec<usize> = inputs
+        .iter()
+        .filter(|(id, output)| {
+            is_external_stage_id(**id)
+                && output
+                    .partition_locations
+                    .values()
+                    .flatten()
+                    .any(|location| {
+                        location.executor_meta.id == executor_id
+                            && location.partition_id.stage_id == stage_id
+                            && location.partition_id.partition_id == partition_id
+                    })
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    lost.sort_unstable();
+    lost
+}
+
+/// The partitions `plan`'s reader of external input `input_id` declares.
+pub(crate) fn external_reader_partitions(
+    plan: &dyn ExecutionPlan,
+    input_id: usize,
+) -> Option<usize> {
+    if let Some(reader) = plan.downcast_ref::<ShuffleReaderExec>()
+        && reader.stage_id == input_id
+    {
+        return Some(reader.partition.len());
+    }
+    if let Some(unresolved) = plan.downcast_ref::<UnresolvedShuffleExec>()
+        && unresolved.stage_id == input_id
+    {
+        return Some(unresolved.output_partition_count);
+    }
+    plan.children()
+        .into_iter()
+        .find_map(|child| external_reader_partitions(child.as_ref(), input_id))
+}
+
+/// `plan` with its reader of external input `input_id` reading `locations`,
+/// for a stage whose plan keeps its readers rather than resolving them from
+/// its inputs.
+pub(crate) fn with_external_locations(
+    plan: Arc<dyn ExecutionPlan>,
+    input_id: usize,
+    locations: &StageOutput,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let rewritten = plan.transform(|node| {
+        let Some(reader) = node.downcast_ref::<ShuffleReaderExec>() else {
+            return Ok(Transformed::no(node));
+        };
+        if reader.stage_id != input_id {
+            return Ok(Transformed::no(node));
+        }
+        // Rebuilt as a plain reader, which is how cache reads are planned. One
+        // with broadcast, coalesced or skew-join reads would silently lose them
+        // here and read the wrong partitions.
+        if reader.broadcast || reader.coalesce.is_some() || reader.skew_join.is_some() {
+            return Err(DataFusionError::Internal(format!(
+                "external input {input_id} is read by a broadcast, coalesced or \
+                 skew-join reader, which cannot be given new locations"
+            )));
+        }
+        let read = ShuffleReaderExec::try_new(
+            input_id,
+            locations
+                .clone()
+                .partition_locations(reader.partition.len()),
+            reader.schema(),
+            reader.properties().partitioning.clone(),
+        )?;
+        Ok(Transformed::yes(Arc::new(read) as Arc<dyn ExecutionPlan>))
+    })?;
+    Ok(rewritten.data)
+}
+
+/// A complete [`StageOutput`] of `locations` for a reader of `partitions`
+/// partitions. A rebuild can have another count; the reader's partitioning is
+/// unknown, so partition `j` folds into `j % partitions`.
+pub(crate) fn fold_external_locations(
+    locations: Vec<Vec<PartitionLocation>>,
+    partitions: usize,
+) -> Result<StageOutput> {
+    let mut output = StageOutput::new();
+    for (partition, locations) in locations.into_iter().enumerate() {
+        if locations.is_empty() {
+            continue;
+        }
+        if partitions == 0 {
+            return Err(BallistaError::Internal(
+                "an external input read with no partitions was rebuilt with data"
+                    .to_owned(),
+            ));
+        }
+        output
+            .partition_locations
+            .entry(partition % partitions)
+            .or_default()
+            .extend(locations);
+    }
+    output.complete = true;
+    Ok(output)
 }
 
 /// This data structure collects the partition locations for an `ExecutionStage`.
@@ -1926,17 +2208,29 @@ fn encode_taskinfo(task_info: TaskInfo) -> protobuf::TaskInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ballista_core::JobId;
+    use ballista_core::hll::DEFAULT_PRECISION;
     use ballista_core::serde::protobuf::{
-        OperatorMetric, SuccessfulTask, TaskColumnStats, TaskStatus, operator_metric,
-        task_status,
+        ColumnSketch, OperatorMetric, SuccessfulTask, TaskColumnStats, TaskStatus,
+        operator_metric, task_status,
     };
     use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::prelude::SessionConfig;
     use std::collections::HashMap;
 
+    /// A stage whose plan is a shuffle writer over an `EmptyExec`, so it has
+    /// one operator with metrics, like the stage plans the planner builds.
     fn make_running_stage(partitions: usize) -> RunningStage {
         let schema = Arc::new(datafusion::arrow::datatypes::Schema::empty());
-        let plan: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema));
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(
+            ShuffleWriterExec::try_new(
+                JobId::new("test-job"),
+                1,
+                Arc::new(EmptyExec::new(schema)),
+                String::new(),
+            )
+            .unwrap(),
+        );
         RunningStage::new(
             1,
             0,
@@ -1962,6 +2256,7 @@ mod tests {
                 partitions: vec![],
                 runtime_stats: vec![],
                 task_column_stats: vec![],
+                runtime_filters: vec![],
                 window_state: vec![],
             })),
             metrics: vec![],
@@ -2055,6 +2350,7 @@ mod tests {
                     partitions: vec![],
                     runtime_stats: vec![],
                     task_column_stats,
+                    runtime_filters: vec![],
                     window_state: vec![],
                 }),
                 global_input_partition_ids: vec![task_id],
@@ -2147,6 +2443,112 @@ mod tests {
         );
         assert_eq!(decoded.output_column_stats[1].null_count, Precision::Absent);
         Ok(())
+    }
+
+    /// A column stat carrying an HLL sketch of `values`.
+    fn sketched_col(column: u32, values: std::ops::Range<i64>) -> TaskColumnStats {
+        sketched_col_at(DEFAULT_PRECISION, column, values)
+    }
+
+    /// A column stat carrying an HLL sketch of `values` at `precision`.
+    fn sketched_col_at(
+        precision: u8,
+        column: u32,
+        values: std::ops::Range<i64>,
+    ) -> TaskColumnStats {
+        let mut hll = HyperLogLog::new(precision);
+        hll.update(
+            &datafusion::arrow::array::Int64Array::from_iter_values(values),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        TaskColumnStats {
+            column,
+            null_count: 0,
+            sketches: vec![ColumnSketch {
+                r#type: SketchType::Hll as i32,
+                data: hll.to_bytes(),
+            }],
+        }
+    }
+
+    #[test]
+    fn test_to_successful_merges_distinct_count_sketches() {
+        // Overlapping key ranges: the union has 1000 distinct values, not the
+        // 1500 a sum of per-task counts would give.
+        let stage = stage_with_col_stats(vec![
+            vec![sketched_col(0, 0..1000), col(1, 0)],
+            vec![sketched_col(0, 500..1000), col(1, 0)],
+        ]);
+        let successful = stage.to_successful();
+        let Precision::Inexact(distinct) =
+            successful.output_column_stats[0].distinct_count
+        else {
+            panic!(
+                "expected an inexact distinct count, got {:?}",
+                successful.output_column_stats[0].distinct_count
+            );
+        };
+        assert!((950..=1050).contains(&distinct), "estimated {distinct}");
+        assert_eq!(
+            successful.output_column_stats[1].distinct_count,
+            Precision::Absent
+        );
+    }
+
+    #[test]
+    fn test_to_successful_merges_sketches_at_a_non_default_precision() {
+        let stage = stage_with_col_stats(vec![
+            vec![sketched_col_at(10, 0, 0..1000), col(1, 0)],
+            vec![sketched_col_at(10, 0, 500..1000), col(1, 0)],
+        ]);
+        let successful = stage.to_successful();
+        let Precision::Inexact(distinct) =
+            successful.output_column_stats[0].distinct_count
+        else {
+            panic!(
+                "expected an inexact distinct count, got {:?}",
+                successful.output_column_stats[0].distinct_count
+            );
+        };
+        // Standard error is 3.3% at precision 10.
+        assert!((800..=1200).contains(&distinct), "estimated {distinct}");
+    }
+
+    #[test]
+    fn test_to_successful_merges_sketches_of_different_precisions() {
+        // The union merges at the lowest precision, in any order.
+        for precisions in [[10, 12, 10], [12, 10, 12], [12, 12, 10]] {
+            let stage = stage_with_col_stats(
+                precisions
+                    .into_iter()
+                    .map(|precision| {
+                        vec![sketched_col_at(precision, 0, 0..1000), col(1, 0)]
+                    })
+                    .collect(),
+            );
+            let successful = stage.to_successful();
+            let Precision::Inexact(distinct) =
+                successful.output_column_stats[0].distinct_count
+            else {
+                panic!("precisions {precisions:?}: expected an inexact distinct count");
+            };
+            // Standard error is 3.3% at precision 10.
+            assert!((800..=1200).contains(&distinct), "estimated {distinct}");
+        }
+    }
+
+    #[test]
+    fn test_to_successful_leaves_distinct_count_absent_if_a_task_did_not_sketch() {
+        let stage = stage_with_col_stats(vec![
+            vec![sketched_col(0, 0..1000), col(1, 0)],
+            vec![col(0, 0), col(1, 0)],
+        ]);
+        let successful = stage.to_successful();
+        assert_eq!(
+            successful.output_column_stats[0].distinct_count,
+            Precision::Absent
+        );
     }
 
     /// Verify that a normal status update transitions the task to Successful.
@@ -2271,6 +2673,58 @@ mod tests {
         let aggregated = operator_metrics.aggregate_by_name();
         assert_eq!(aggregated.output_rows(), Some(650));
         assert_eq!(aggregated.elapsed_compute().unwrap(), 65);
+    }
+
+    /// Tasks whose metrics don't match the stage plan are skipped whatever
+    /// order they report in. A mismatched first task must not set the shape
+    /// for the stage and crowd out the tasks that match the plan.
+    #[test]
+    fn test_update_task_metrics_checks_each_task_against_the_stage_plan() {
+        let mut stage = make_running_stage(3);
+        append_running_task(&mut stage, 0, "executor-1", vec![0]);
+        append_running_task(&mut stage, 1, "executor-1", vec![1]);
+        append_running_task(&mut stage, 2, "executor-1", vec![2]);
+        assert_eq!(stage.plan_metrics_len, 1);
+
+        // The first task to report ran a plan with two operators with metrics.
+        let err = stage
+            .update_task_metrics(
+                0,
+                vec![
+                    make_operator_metrics_set(100, 10),
+                    make_operator_metrics_set(100, 10),
+                ],
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "task 0 reported 2 operator metrics sets but the stage plan has 1"
+            ),
+            "{err}"
+        );
+        assert!(stage.stage_metrics.is_none());
+        // Only the first skipped task warns.
+        assert!(!stage.skipped_metrics_warned);
+        stage.log_skipped_metrics("test-job", 0, &err);
+        assert!(stage.skipped_metrics_warned);
+
+        // A task that matches the plan merges even though it reported second.
+        stage
+            .update_task_metrics(1, vec![make_operator_metrics_set(200, 20)])
+            .unwrap();
+        let metrics = stage.stage_metrics.as_ref().unwrap();
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].output_rows(), Some(200));
+
+        // Another mismatched task is skipped and leaves the merged metrics alone.
+        let err = stage
+            .update_task_metrics(2, vec![make_operator_metrics_set(300, 30); 3])
+            .unwrap_err();
+        stage.log_skipped_metrics("test-job", 2, &err);
+        assert!(stage.skipped_metrics_warned);
+        let metrics = stage.stage_metrics.as_ref().unwrap();
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].output_rows(), Some(200));
     }
 
     /// A task that covers multiple global partitions must file each partition's
@@ -2526,6 +2980,7 @@ mod tests {
                     partitions: vec![],
                     runtime_stats: vec![],
                     task_column_stats: vec![],
+                    runtime_filters: vec![],
                     window_state: vec![],
                 });
             stage.append_runtime_stats_reports(

@@ -18,17 +18,25 @@
 use std::future::IntoFuture;
 use std::sync::Arc;
 
+use crate::codec::{
+    PyBallistaLogicalExtensionCodec, PyBallistaPhysicalExtensionCodec, ballista_codec,
+};
 use crate::utils::to_pyerr;
 use crate::utils::{spawn_feature, wait_for_future};
+use ballista_core::RuntimeProducer;
+use ballista_core::object_store::{
+    runtime_env_with_s3_support, session_config_with_s3_support,
+    session_state_with_s3_support, state_with_s3_support,
+};
 use ballista_core::serde::protobuf::scheduler_grpc_client::SchedulerGrpcClient;
 use ballista_executor::executor_process::{
-    start_executor_process, ExecutorProcessConfig,
+    ExecutorProcessConfig, start_executor_process, with_spill_dir,
 };
 use ballista_scheduler::cluster::BallistaCluster;
 use ballista_scheduler::config::SchedulerConfig;
 use ballista_scheduler::scheduler_process::start_server;
 use pyo3::exceptions::PyException;
-use pyo3::{pyclass, pymethods, PyResult, Python};
+use pyo3::{PyResult, Python, pyclass, pymethods};
 use tokio::task::JoinHandle;
 
 #[pyclass(name = "BallistaScheduler", module = "ballista", subclass)]
@@ -42,7 +50,18 @@ impl PyScheduler {
     #[pyo3(signature = (bind_host=None, bind_port=None))]
     #[new]
     pub fn new(_py: Python, bind_host: Option<String>, bind_port: Option<u16>) -> Self {
-        let mut config = SchedulerConfig::default();
+        let mut config = SchedulerConfig {
+            override_logical_codec: Some(Arc::new(
+                PyBallistaLogicalExtensionCodec::default(),
+            )),
+            override_physical_codec: Some(Arc::new(
+                PyBallistaPhysicalExtensionCodec::default(),
+            )),
+            ..Default::default()
+        }
+        // S3 support, as in the scheduler binary
+        .with_override_config_producer(Arc::new(session_config_with_s3_support))
+        .with_override_session_builder(Arc::new(session_state_with_s3_support));
 
         if let Some(bind_port) = bind_port {
             config.bind_port = bind_port;
@@ -141,7 +160,7 @@ pub struct PyExecutor {
 //        which forked it. This will be investigated further
 #[pymethods]
 impl PyExecutor {
-    #[pyo3(signature = (bind_port=None, bind_host =None, scheduler_host = None, scheduler_port = None, vcores = None))]
+    #[pyo3(signature = (bind_port=None, bind_host =None, scheduler_host = None, scheduler_port = None, vcores = None, work_dir = None))]
     #[new]
     pub fn new(
         _py: Python,
@@ -150,8 +169,17 @@ impl PyExecutor {
         scheduler_host: Option<String>,
         scheduler_port: Option<u16>,
         vcores: Option<u16>,
+        work_dir: Option<String>,
     ) -> PyResult<Self> {
-        let mut config = ExecutorProcessConfig::default();
+        let mut config = ExecutorProcessConfig {
+            override_logical_codec: Some(Arc::new(
+                PyBallistaLogicalExtensionCodec::default(),
+            )),
+            override_physical_codec: Some(Arc::new(
+                PyBallistaPhysicalExtensionCodec::default(),
+            )),
+            ..Default::default()
+        };
         if let Some(port) = bind_port {
             config.port = port;
         }
@@ -169,10 +197,20 @@ impl PyExecutor {
         }
 
         if let Some(vcores) = vcores {
-            // TODO: this is temporary hack until we update to latest version
-            // config.vcores = vcores as usize
-            config.concurrent_tasks = vcores as usize;
+            config.vcores = vcores as usize;
         }
+
+        // Shuffle and spill files go under work_dir; when unset, the
+        // executor picks a temp work dir and spills to the OS temp dir.
+        config.work_dir = work_dir;
+
+        // S3 support, and spilling under work_dir, as in the executor binary
+        config.override_config_producer = Some(Arc::new(session_config_with_s3_support));
+        let s3_runtime: RuntimeProducer = Arc::new(runtime_env_with_s3_support);
+        config.override_runtime_producer = Some(match config.work_dir.clone() {
+            Some(work_dir) => with_spill_dir(s3_runtime, work_dir),
+            None => s3_runtime,
+        });
 
         let config = Arc::new(config);
         Ok(Self {
@@ -255,9 +293,7 @@ impl PyExecutor {
             self.config.port,
             self.config.scheduler_host,
             self.config.scheduler_port,
-            // TODO: this is temporary hack until we update to latest version
-            // self.config.vcores,
-            self.config.concurrent_tasks,
+            self.config.vcores,
             self.handle.is_some()
         )
     }
@@ -275,21 +311,29 @@ pub fn setup_test_cluster(py: Python) -> PyResult<(String, u16)> {
 
 async fn _setup_test_cluster() -> (String, u16) {
     let config = <datafusion::prelude::SessionConfig as ballista::prelude::SessionConfigExt>::new_with_ballista();
-    let default_codec = ballista_core::serde::BallistaCodec::default();
 
-    let addr = ballista_scheduler::standalone::new_standalone_scheduler()
-        .await
-        .expect("scheduler to be created");
+    let addr = ballista_scheduler::standalone::new_standalone_scheduler_with_builder(
+        Arc::new(session_state_with_s3_support),
+        Arc::new(session_config_with_s3_support),
+        ballista_codec(),
+    )
+    .await
+    .expect("scheduler to be created");
 
     let host = "localhost".to_string();
 
     let scheduler =
         connect_to_scheduler(format!("http://{}:{}", host, addr.port())).await;
 
-    ballista_executor::new_standalone_executor(
+    let function_registry =
+        (&state_with_s3_support().expect("session state to be created")).into();
+    ballista_executor::new_standalone_executor_from_builder(
         scheduler,
         ballista::prelude::SessionConfigExt::ballista_standalone_parallelism(&config),
-        default_codec,
+        Arc::new(session_config_with_s3_support),
+        Arc::new(runtime_env_with_s3_support),
+        ballista_codec(),
+        function_registry,
     )
     .await
     .expect("executor to be created");

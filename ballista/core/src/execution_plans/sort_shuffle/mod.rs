@@ -33,14 +33,14 @@ mod buffer;
 mod config;
 mod index;
 mod multi_stream_reader;
+mod partition_id;
 mod partitioned_batch_iterator;
 mod reader;
 mod spill;
 mod writer;
 
-pub use buffer::BufferedBatches;
 pub use config::SortShuffleConfig;
 pub use index::ShuffleIndex;
 pub use reader::{get_index_path, is_sort_shuffle_output, stream_sort_shuffle_partition};
 pub use spill::SpillManager;
-pub use writer::SortShuffleWriterExec;
+pub use writer::{ShuffleRouting, SortShuffleWriterExec};

@@ -50,9 +50,11 @@ Usage:
     LIMIT 10
 """
 
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Callable
 import warnings
 import time
+
+from datafusion import DataFrame
 
 try:
     from IPython.core.magic import Magics, magics_class, line_magic, line_cell_magic
@@ -108,7 +110,7 @@ except ImportError:
             return decorator
 
 
-from .extension import BallistaSessionContext, DistributedDataFrame
+from .extension import BallistaSessionContext, ExecutionPlanVisualization
 
 
 class BallistaConnectionError(Exception):
@@ -130,7 +132,7 @@ class BallistaMagics(Magics):
         super().__init__(shell)
         self._ctx: Optional[BallistaSessionContext] = None
         self._address: Optional[str] = None
-        self._last_result: Optional[DistributedDataFrame] = None
+        self._last_result: Optional[str] = None
         self._query_history: List[Dict[str, Any]] = []
 
     @property
@@ -216,13 +218,17 @@ class BallistaMagics(Magics):
                 self._ctx.register_parquet(table_name, file_name)
             elif file_type == "csv":
                 self._ctx.register_csv(table_name, file_name)
+            elif file_type == "json":
+                self._ctx.register_json(table_name, file_name)
+            elif file_type == "avro":
+                self._ctx.register_avro(table_name, file_name)
             else:
                 raise NotImplementedError(
                     "Currently not supporting the inserted file format"
                 )
 
     @line_cell_magic
-    def sql(self, line: str, cell=None) -> Optional[DistributedDataFrame]:
+    def sql(self, line: str, cell=None) -> Optional[DataFrame]:
         """
         Execute a SQL query (both line and cell magic).
 
@@ -312,14 +318,12 @@ class BallistaMagics(Magics):
         status_lines = [
             "Status: Connected",
             f"Address: {self._address}",
-            f"Session ID: {self._ctx.session_id}",
+            f"Session ID: {self._ctx.session_id()}",
             f"Queries executed: {len(self._query_history)}",
         ]
 
         if self._last_result is not None:
-            status_lines.append(
-                "Last result: Available (access via '_' or '_last_result')"
-            )
+            status_lines.append("Last result: Available (access via '_last_result')")
 
         def _format_html_status_output(line: str) -> str:
             name, value = line.split(":", 1)
@@ -331,11 +335,27 @@ class BallistaMagics(Magics):
         else:
             print("\n".join(status_lines))
 
+    def _get_tables(self) -> Dict[str, List[str]]:
+        """Get tables and their respective schemas (in terms of database schema)."""
+        try:
+            catalog = self.ctx.catalog()
+            schema_names = list(catalog.schema_names())
+            if schema_names:
+                tables_info = {}
+                for schema_name in schema_names:
+                    tables_info[schema_name] = list(
+                        catalog.schema(name=schema_name).table_names()
+                    )
+                return tables_info
+        except (AttributeError, NotImplementedError) as e:
+            warnings.warn(f"Could not retrieve tables from catalog: {e}")
+        return {}
+
     def _tables(self) -> Optional[str]:
         """List all registered tables."""
         try:
             # Get table names from the catalog and their respective schemas
-            tables = self.ctx.get_tables()
+            tables = self._get_tables()
             if not tables:
                 return "No tables registered.\n\nUse ctx.register_parquet() or ctx.register_csv() to register tables."
             schema_count = len(tables.keys())
@@ -372,7 +392,7 @@ class BallistaMagics(Magics):
                     )
                 )
             else:
-                print("".join(val["content"] for val in lines))
+                print("\n".join(val["content"] for val in lines))
         except Exception as e:
             warnings.warn(f"Error listing tables: {e}")
 
@@ -400,7 +420,7 @@ class BallistaMagics(Magics):
     def _execute_sql(
         self,
         query: str,
-    ) -> Optional[DistributedDataFrame]:
+    ) -> Optional[DataFrame]:
         """Execute a SQL query and return the result."""
         start_time = time.time()
 
@@ -480,16 +500,13 @@ Exploration:
     %ballista schema <table>  - Show table schema
 
 Table-register:
-    %register [format] [schema.table_name] [file_path] - Register a new table in the current Ballista Context
+    %register <format> <table_name> <file_path> - Register a table (parquet, csv, json, avro)
 
 Query:
     %sql <query>              - Execute single-line SQL query
 
-    %%sql [options] [var]     - Execute multi-line SQL query
-        Options:
-            --no-display      - Don't display results
-            --limit N         - Limit displayed rows (default: 50)
-        var                   - Store result in variable
+    %%sql [var]               - Execute multi-line SQL query,
+                                optionally storing the result in `var`
 
 History:
     %ballista history         - Show recent query history
@@ -512,6 +529,135 @@ Examples:
             display(HTML(f"<pre>{help_info}</pre>"))
         else:
             print(help_info)
+
+
+def explain_visual(df: DataFrame, analyze: bool = False) -> ExecutionPlanVisualization:
+    """
+    Generate a visual representation of the query plan.
+
+    This method creates an SVG visualization of the DataFrame's logical plan,
+    which can be displayed directly in Jupyter notebooks. The query is not
+    executed.
+
+    Args:
+        df: DataFrame to visualize.
+        analyze: Deprecated. It only labels the visualization; it does not
+            run the query or add runtime statistics, and passing ``True``
+            emits a ``DeprecationWarning``. Use ``df.explain(analyze=True)``
+            for runtime statistics.
+
+    Returns:
+        ExecutionPlanVisualization: An object that renders as SVG in Jupyter.
+
+    Example:
+        >>> df = ctx.sql("SELECT * FROM orders WHERE amount > 100")
+        >>> explain_visual(df)  # Displays SVG in notebook
+        >>> viz = explain_visual(df)
+        >>> viz.save("plan.svg")  # Save to file
+    """
+    if analyze:
+        warnings.warn(
+            "explain_visual(analyze=True) is deprecated: it does not run the "
+            "query or show runtime statistics. Use df.explain(analyze=True) "
+            "for runtime statistics.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+    # Get the execution plan as a string representation
+    # Note: explain() prints but doesn't return a string, so we use logical_plan()
+    try:
+        plan = df.logical_plan()
+        plan_str = plan.display_indent()
+    except Exception:
+        # Fallback if logical_plan() fails
+        plan_str = "Unable to retrieve execution plan"
+    return ExecutionPlanVisualization(plan_str, analyze=analyze)
+
+
+def collect_with_progress(
+    df: DataFrame,
+    callback: Optional[Callable] = None,
+    poll_interval: float = 0.5,
+):
+    """
+    Collect results with progress indication.
+
+    For long-running queries, this method provides progress updates
+    through a callback function or displays elapsed time in Jupyter.
+
+    Args:
+        df: DataFrame to collect.
+        callback: Optional function to call with progress updates.
+                 Signature: callback(status: str, progress: float).
+                 ``progress`` is ``-1.0`` while the query runs and ``1.0``
+                 when it completes.
+        poll_interval: How often to check progress (seconds).
+
+    Returns:
+        The collected result batches.
+
+    Example:
+        >>> def my_callback(status, progress):
+        ...     print(status)
+        >>> batches = collect_with_progress(df, callback=my_callback)
+    """
+    import threading
+
+    result = [None]
+    error = [None]
+    done = threading.Event()
+
+    def execute():
+        try:
+            result[0] = df.collect()
+        except Exception as e:
+            error[0] = e
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=execute)
+    thread.start()
+
+    # Check if we're in a Jupyter environment
+    try:
+        from IPython.display import clear_output
+        from IPython.core.getipython import get_ipython
+
+        in_jupyter = get_ipython() is not None
+    except (ImportError, AttributeError):
+        in_jupyter = False
+
+    start_time = time.time()
+
+    if in_jupyter and callback is None:
+        # Display a simple progress indicator
+        try:
+            while not done.wait(timeout=poll_interval):
+                elapsed = time.time() - start_time
+                clear_output(wait=True)
+                print(f"⏳ Query executing... ({elapsed:.1f}s elapsed)")
+
+            clear_output(wait=True)
+            elapsed = time.time() - start_time
+            print(f"✓ Query completed in {elapsed:.1f}s")
+        except Exception:
+            pass  # Ignore display errors
+    elif callback is not None:
+        while not done.wait(timeout=poll_interval):
+            elapsed = time.time() - start_time
+            callback(f"Executing ({elapsed:.1f}s)", -1.0)  # -1 means indeterminate
+
+        elapsed = time.time() - start_time
+        callback(f"Completed in {elapsed:.1f}s", 1.0)
+    else:
+        done.wait()
+
+    thread.join()
+
+    if error[0] is not None:
+        raise error[0]
+
+    return result[0]
 
 
 def load_ipython_extension(ipython):

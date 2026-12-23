@@ -30,8 +30,8 @@ use log::{debug, error, info, warn};
 use ballista_core::JobId;
 use ballista_core::error::{BallistaError, Result};
 use ballista_core::execution_plans::{
-    RangeShuffleWriterExec, ShuffleWriter, ShuffleWriterExec, SortShuffleWriterExec,
-    UnresolvedShuffleExec,
+    PipelinedShuffleWriterExec, RangeShuffleWriterExec, ShuffleWriter, ShuffleWriterExec,
+    SortShuffleWriterExec, UnresolvedShuffleExec,
 };
 #[cfg(test)]
 use ballista_core::extension::SessionConfigExt;
@@ -44,7 +44,8 @@ use ballista_core::serde::protobuf::{
 };
 use ballista_core::serde::protobuf::{RunningTask, task_status};
 use ballista_core::serde::scheduler::{
-    ExecutorMetadata, PartitionId, PartitionLocation, PartitionStats, TaskKey,
+    ExecutorEndpoint, ExecutorMetadata, PartitionId, PartitionLocation, PartitionStats,
+    TaskKey,
 };
 use ballista_core::serde::{BallistaCodec, protobuf};
 use datafusion::prelude::SessionContext;
@@ -58,10 +59,16 @@ use crate::scheduler_server::event::QueryStageSchedulerEvent;
 use crate::scheduler_server::timestamp_millis;
 use ballista_core::execution_plans::log_merged_runtime_stats;
 
+use crate::cache::CACHE_DATA_LOST;
+use crate::cache::is_external_stage_id;
 pub(crate) use crate::state::execution_stage::{
     ExecutionStage, ResolvedStage, StageOutput, TaskInfo, UnresolvedStage,
 };
-use crate::state::execution_stage::{FailedStage, RunningStage, SuccessfulStage};
+use crate::state::execution_stage::{
+    FailedStage, RunningStage, SuccessfulStage, external_fetch_failures, external_inputs,
+    external_reader_partitions, fold_external_locations, reads_external_data_on,
+};
+use crate::state::pipelined_graph::PipelinedExecutionGraph;
 use crate::state::task_manager::UpdatedStages;
 
 /// Boxed [ExecutionGraph]
@@ -238,6 +245,76 @@ pub trait ExecutionGraph: Debug + std::any::Any {
         executor_id: &str,
     ) -> Result<(HashSet<usize>, Vec<RunningTaskInfo>)>;
 
+    /// Return a bound-but-never-launched task to pending.
+    ///
+    /// Used when `launch_tasks` cannot dispatch a batch (e.g. a transient
+    /// executor-metadata miss) so the partitions are not left stranded as
+    /// `Running` with no status updates ever arriving. See #2691.
+    ///
+    /// Only resets the slot when `task` still belongs to the current stage
+    /// attempt and the slot is `Running` on `executor_id`. Task ids restart
+    /// after a rollback, so a late reset must never touch a slot that was
+    /// re-bound in a newer attempt or launched on another executor.
+    ///
+    /// Returns `true` when the task was reset.
+    ///
+    /// The default implementation resets nothing and returns `false`, so
+    /// existing out-of-tree implementations keep compiling.
+    fn reset_unlaunched_task(
+        &mut self,
+        _task: &TaskDescription,
+        _executor_id: &str,
+    ) -> bool {
+        false
+    }
+
+    /// Whether a stage that has not finished reads cache data (an external
+    /// input) held on `executor_id`. The graph cannot re-run another job's
+    /// output, so losing it fails the job.
+    fn reads_external_data_on(&self, executor_id: &str) -> bool {
+        self.stages().values().any(|stage| match stage {
+            ExecutionStage::UnResolved(stage) => {
+                reads_external_data_on(&stage.inputs, executor_id)
+            }
+            ExecutionStage::Resolved(stage) => {
+                reads_external_data_on(&stage.inputs, executor_id)
+            }
+            ExecutionStage::Running(stage) => {
+                reads_external_data_on(&stage.inputs, executor_id)
+            }
+            _ => false,
+        })
+    }
+
+    /// The external (cache) inputs stages wait for: lost, and not provided
+    /// again yet, sorted.
+    fn waiting_external_inputs(&self) -> Vec<usize> {
+        let mut waiting: Vec<usize> = waiting_external_inputs(self.stages()).collect();
+        waiting.sort_unstable();
+        waiting.dedup();
+        waiting
+    }
+
+    /// Whether the graph resumes after losing an external input, once
+    /// [`resolve_external_input`](Self::resolve_external_input) provides it
+    /// again. Otherwise losing one fails the job.
+    fn recovers_external_inputs(&self) -> bool {
+        false
+    }
+
+    /// Provides lost external input `input_id` again, at `locations` (by
+    /// partition), and resolves the stages it completes.
+    fn resolve_external_input(
+        &mut self,
+        input_id: usize,
+        _locations: Vec<Vec<PartitionLocation>>,
+    ) -> Result<Vec<QueryStageSchedulerEvent>> {
+        Err(BallistaError::General(format!(
+            "job {} cannot resume after losing external input {input_id}",
+            self.job_id()
+        )))
+    }
+
     /// Converts an unresolved stage to resolved state.
     ///
     /// Returns true if the stage was successfully resolved, false if the stage
@@ -295,6 +372,16 @@ pub trait ExecutionGraph: Debug + std::any::Any {
     /// Exposes executions stages and stage id's
     fn stages(&self) -> &HashMap<usize, ExecutionStage>;
 
+    /// Stage ids of the final stage(s), whose output is the job's result —
+    /// those whose `output_links` is empty.
+    fn final_stage_ids(&self) -> HashSet<usize> {
+        self.stages()
+            .iter()
+            .filter(|(_, stage)| stage.output_links().is_empty())
+            .map(|(stage_id, _)| *stage_id)
+            .collect()
+    }
+
     /// Stage ids of all non-final (intermediate) stages — those whose
     /// `output_links` is non-empty. The final stage(s) are excluded.
     fn intermediate_stage_ids(&self) -> Vec<u32> {
@@ -329,6 +416,45 @@ pub trait ExecutionGraph: Debug + std::any::Any {
 
     /// Clones execution graph
     fn cloned(&self) -> ExecutionGraphBox;
+
+    /// The graph as a pipelined job's, which places every task at once, or
+    /// `None` for a graph that schedules stage by stage.
+    fn as_pipelined(&self) -> Option<&PipelinedExecutionGraph> {
+        None
+    }
+
+    /// Mutable form of [`Self::as_pipelined`].
+    fn as_pipelined_mut(&mut self) -> Option<&mut PipelinedExecutionGraph> {
+        None
+    }
+}
+
+/// Reset a still-Running task_info slot so its partitions return to pending.
+///
+/// The reset only applies when the stage is still on the attempt `task` was
+/// bound in and the slot is `Running` on `executor_id`; see
+/// [`ExecutionGraph::reset_unlaunched_task`].
+pub(crate) fn reset_unlaunched_task_in_stages(
+    stages: &mut HashMap<usize, ExecutionStage>,
+    task: &TaskDescription,
+    executor_id: &str,
+) -> bool {
+    let key = &task.key;
+    let Some(ExecutionStage::Running(stage)) = stages.get_mut(&key.stage_id) else {
+        return false;
+    };
+    if stage.stage_attempt_num != task.stage_attempt_num {
+        return false;
+    }
+    let Some(info) = stage.task_infos.get(key.task_id) else {
+        return false;
+    };
+    match &info.task_status {
+        task_status::Status::Running(running) if running.executor_id == executor_id => {}
+        _ => return false,
+    }
+    stage.reset_task_info(key.task_id);
+    true
 }
 
 /// Serialize an [ExecutionGraph] to its protobuf byte representation.
@@ -630,6 +756,7 @@ impl StaticExecutionGraph {
                     queued_at,
                     started_at,
                     scheduler: scheduler_id.to_string(),
+                    pipelined_output_locations: vec![],
                 })),
             },
             queued_at,
@@ -959,9 +1086,37 @@ impl StaticExecutionGraph {
         Ok((reset_stage, all_running_tasks))
     }
 
+    /// Discard the outputs a rolled-back stage's finished tasks already pushed
+    /// to its output links (or, for a final stage, to the job's output). The
+    /// stage re-runs every task, so keeping them would produce those
+    /// partitions twice.
+    fn discard_stage_outputs(&mut self, stage_id: usize, output_links: &[usize]) {
+        if output_links.is_empty() {
+            self.output_locations
+                .retain(|loc| loc.partition_id.stage_id != stage_id);
+        }
+        for link in output_links {
+            if let Some(ExecutionStage::UnResolved(linked_stage)) =
+                self.stages.get_mut(link)
+                && let Some(stage_output) = linked_stage.inputs.get_mut(&stage_id)
+            {
+                stage_output.partition_locations.clear();
+                stage_output.complete = false;
+            }
+        }
+    }
+
     /// Clear the stage failure count for this stage if the stage is finally success
     fn clear_stage_failure(&mut self, stage_id: usize) {
         self.failed_stage_attempts.remove(&stage_id);
+    }
+
+    /// Mutable stage access for tests that need to build states the
+    /// scheduling paths cannot reach on their own (e.g. a plan whose
+    /// rewrite fails).
+    #[cfg(test)]
+    pub(crate) fn stages_mut(&mut self) -> &mut HashMap<usize, ExecutionStage> {
+        &mut self.stages
     }
 }
 
@@ -1019,6 +1174,8 @@ impl StaticExecutionGraph {
     ) -> Result<TaskStatusUpdateResult> {
         let job_id = self.job_id().to_owned();
         let mut metrics_info = StageMetricsInfo::default();
+        // The locations this update reports share one copy of the address.
+        let endpoint = Arc::new(ExecutorEndpoint::from(executor));
         // First of all, classify the statuses by stages
         let mut job_task_statuses: HashMap<usize, Vec<TaskStatus>> = HashMap::new();
         for task_status in task_statuses {
@@ -1056,6 +1213,7 @@ impl StaticExecutionGraph {
         let mut resubmit_successful_stages: HashMap<usize, HashSet<usize>> =
             HashMap::new();
         let mut reset_running_stages: HashMap<usize, HashSet<usize>> = HashMap::new();
+        let mut lost_external_inputs: HashSet<usize> = HashSet::new();
 
         for (stage_id, stage_task_statuses) in job_task_statuses {
             if let Some(stage) = self.stages.get_mut(&stage_id) {
@@ -1108,58 +1266,107 @@ impl StaticExecutionGraph {
                                         .entry(stage_id)
                                         .or_default();
                                     failed_attempts.insert(task_stage_attempt_num);
+                                    let map_stage_id =
+                                        fetch_partiton_error.map_stage_id as usize;
+                                    let map_partition_id =
+                                        fetch_partiton_error.map_partition_id as usize;
+                                    let executor_id = fetch_partiton_error.executor_id;
+                                    // A cache's build stage id can match one of this
+                                    // job's: the cache inputs the failure names, and
+                                    // whether an own input on that executor does too.
+                                    // Neither does if an earlier failure in this
+                                    // batch removed what was there: the same loss.
+                                    let lost_cache = external_fetch_failures(
+                                        &running_stage.inputs,
+                                        &executor_id,
+                                        map_stage_id,
+                                        map_partition_id,
+                                    );
+                                    let lost_own = running_stage
+                                        .inputs
+                                        .get(&map_stage_id)
+                                        .is_some_and(|input| {
+                                            input
+                                                .partition_locations
+                                                .values()
+                                                .flatten()
+                                                .any(|location| {
+                                                    location.executor_meta.id
+                                                        == executor_id
+                                                })
+                                        });
                                     if failed_attempts.len() < max_stage_failures {
-                                        let map_stage_id =
-                                            fetch_partiton_error.map_stage_id as usize;
-                                        let map_partition_id = fetch_partiton_error
-                                            .map_partition_id
-                                            as usize;
-                                        let executor_id =
-                                            fetch_partiton_error.executor_id;
-
                                         if !failed_stages.is_empty() {
                                             let error_msg = format!(
                                                 "Stages was marked failed, ignore FetchPartitionError from task {task_identity}"
                                             );
                                             warn!("{error_msg}");
                                         } else {
+                                            // Cache data is another job's output: the
+                                            // stage waits for it to be rebuilt, and no
+                                            // stage of this graph re-runs.
+                                            for input in &lost_cache {
+                                                running_stage.remove_input_partitions(
+                                                    *input,
+                                                    map_partition_id,
+                                                    &executor_id,
+                                                )?;
+                                                lost_external_inputs.insert(*input);
+                                            }
                                             // There are different removal strategies here.
                                             // We can choose just remove the map_partition_id in the FetchPartitionError, when resubmit the input stage, there are less tasks
                                             // need to rerun, but this might miss many more bad input partitions, lead to more stage level retries in following.
                                             // Here we choose remove all the bad input partitions which match the same executor id in this single input stage.
                                             // There are other more aggressive approaches, like considering the executor is lost and check all the running stages in this graph.
                                             // Or count the fetch failure number on executor and mark the executor lost globally.
-                                            let removed_map_partitions = running_stage
-                                                .remove_input_partitions(
-                                                    map_stage_id,
-                                                    map_partition_id,
-                                                    &executor_id,
-                                                )?;
-
-                                            let failure_reasons = rollback_running_stages
-                                                .entry(stage_id)
-                                                .or_insert_with(HashSet::new);
-                                            failure_reasons.insert(executor_id);
-
-                                            let missing_inputs =
+                                            if lost_own {
+                                                let removed_map_partitions =
+                                                    running_stage
+                                                        .remove_input_partitions(
+                                                            map_stage_id,
+                                                            map_partition_id,
+                                                            &executor_id,
+                                                        )?;
                                                 resubmit_successful_stages
                                                     .entry(map_stage_id)
-                                                    .or_default();
-                                            missing_inputs.extend(removed_map_partitions);
-                                            warn!(
-                                                "Need to resubmit the current running Stage {stage_id} and its map Stage {map_stage_id} due to FetchPartitionError from task {task_identity}"
-                                            )
+                                                    .or_default()
+                                                    .extend(removed_map_partitions);
+                                                warn!(
+                                                    "Need to resubmit the current running Stage {stage_id} and its map Stage {map_stage_id} due to FetchPartitionError from task {task_identity}"
+                                                )
+                                            } else if !lost_cache.is_empty() {
+                                                warn!(
+                                                    "Stage {stage_id} {CACHE_DATA_LOST} on executor {executor_id} (inputs {lost_cache:?}), reported by task {task_identity}; it waits for a rebuild"
+                                                )
+                                            } else {
+                                                warn!(
+                                                    "Task {task_identity} failed to fetch from executor {executor_id}, whose data stage {stage_id} already found lost"
+                                                )
+                                            }
+                                            rollback_running_stages
+                                                .entry(stage_id)
+                                                .or_insert_with(HashSet::new)
+                                                .insert(executor_id);
                                         }
                                     } else {
-                                        let error_msg = format!(
+                                        let mut error_msg = format!(
                                             "Stage {} has failed {} times, \
                                             most recent failure reason: {:?}",
                                             stage_id,
                                             max_stage_failures,
                                             failed_task.error
                                         );
+                                        if !lost_cache.is_empty() {
+                                            error_msg.push_str(&format!(
+                                                " ({CACHE_DATA_LOST} on executor {executor_id}; retry the query)"
+                                            ));
+                                        }
                                         error!("{error_msg}");
-                                        failed_stages.insert(stage_id, error_msg);
+                                        record_stage_failure(
+                                            &mut failed_stages,
+                                            stage_id,
+                                            error_msg,
+                                        );
                                     }
                                 }
                                 Some(FailedReason::ExecutionError(_)) => {
@@ -1170,7 +1377,11 @@ impl StaticExecutionGraph {
                                         executor.id.clone(),
                                         "execution_error".to_string(),
                                     ));
-                                    failed_stages.insert(stage_id, failed_task.error);
+                                    record_stage_failure(
+                                        &mut failed_stages,
+                                        stage_id,
+                                        failed_task.error,
+                                    );
                                 }
                                 Some(_) => {
                                     if failed_task.retryable
@@ -1274,9 +1485,15 @@ impl StaticExecutionGraph {
                                 stage_id,
                                 executor.id.clone(),
                             ));
-                            // update task metrics for successful task
-                            running_stage
-                                .update_task_metrics(task_id, operator_metrics)?;
+                            // Metrics only feed the plan display and the REST
+                            // API. A task whose metrics can't be merged still
+                            // succeeded, and failing here would drop its status
+                            // and leave the stage, and the job, unfinished.
+                            if let Err(e) = running_stage
+                                .update_task_metrics(task_id, operator_metrics)
+                            {
+                                running_stage.log_skipped_metrics(&job_id, task_id, &e);
+                            }
 
                             let SuccessfulTask {
                                 partitions,
@@ -1290,7 +1507,7 @@ impl StaticExecutionGraph {
                                 .append_window_state_reports(task_id, window_state);
 
                             locations.append(&mut partition_to_location(
-                                &job_id, task_id, stage_id, executor, partitions,
+                                &job_id, task_id, stage_id, &endpoint, partitions,
                             ));
                         } else {
                             warn!(
@@ -1359,6 +1576,19 @@ impl StaticExecutionGraph {
                                     && current_running_stages.contains(
                                         &(fetch_partiton_error.map_stage_id as usize),
                                     )
+                                    // A cache's build stage id can match one of
+                                    // this job's: reset own inputs only, never for
+                                    // a failed cache fetch (a lost cache fails the
+                                    // stage when it runs again).
+                                    && unsolved_stage
+                                        .inputs
+                                        .contains_key(&(fetch_partiton_error.map_stage_id as usize))
+                                    && external_fetch_failures(
+                                        &unsolved_stage.inputs,
+                                        &fetch_partiton_error.executor_id,
+                                        fetch_partiton_error.map_stage_id as usize,
+                                        fetch_partiton_error.map_partition_id as usize,
+                                    ).is_empty()
                                     && !unsolved_stage
                                         .last_attempt_failure_reasons
                                         .contains(&fetch_partiton_error.executor_id) =>
@@ -1500,16 +1730,26 @@ impl StaticExecutionGraph {
             }
         }
 
-        let (events, stage_metrics) = self.processing_stages_update(UpdatedStages {
-            resolved_stages,
-            successful_stages,
-            failed_stages,
-            rollback_running_stages,
-            resubmit_successful_stages: resubmit_successful_stages
-                .keys()
-                .cloned()
-                .collect(),
-        })?;
+        let job_failing = !failed_stages.is_empty();
+        let (mut events, stage_metrics) =
+            self.processing_stages_update(UpdatedStages {
+                resolved_stages,
+                successful_stages,
+                failed_stages,
+                rollback_running_stages,
+                resubmit_successful_stages: resubmit_successful_stages
+                    .keys()
+                    .cloned()
+                    .collect(),
+            })?;
+        if !job_failing && !lost_external_inputs.is_empty() {
+            let mut inputs: Vec<usize> = lost_external_inputs.into_iter().collect();
+            inputs.sort_unstable();
+            events.push(QueryStageSchedulerEvent::ExternalInputLost {
+                job_id: self.job_id.clone(),
+                inputs,
+            });
+        }
 
         // Combine task metrics collected during processing with stage metrics
         metrics_info
@@ -1732,6 +1972,61 @@ impl ExecutionGraph for StaticExecutionGraph {
         }
     }
 
+    fn reset_unlaunched_task(
+        &mut self,
+        task: &TaskDescription,
+        executor_id: &str,
+    ) -> bool {
+        reset_unlaunched_task_in_stages(&mut self.stages, task, executor_id)
+    }
+
+    /// The stages reading a lost external input are rolled back, and wait
+    /// unresolved until `resolve_external_input` provides it again.
+    fn recovers_external_inputs(&self) -> bool {
+        true
+    }
+
+    fn resolve_external_input(
+        &mut self,
+        input_id: usize,
+        locations: Vec<Vec<PartitionLocation>>,
+    ) -> Result<Vec<QueryStageSchedulerEvent>> {
+        let mut resolvable = Vec::new();
+        for (stage_id, stage) in self.stages.iter_mut() {
+            let ExecutionStage::UnResolved(stage) = stage else {
+                continue;
+            };
+            if stage
+                .inputs
+                .get(&input_id)
+                .is_none_or(|input| input.is_complete())
+            {
+                continue;
+            }
+            let partitions = external_reader_partitions(stage.plan.as_ref(), input_id)
+                .ok_or_else(|| {
+                    BallistaError::Internal(format!(
+                        "stage {stage_id} waits on external input {input_id} but does not read it"
+                    ))
+                })?;
+            stage.inputs.insert(
+                input_id,
+                fold_external_locations(locations.clone(), partitions)?,
+            );
+            if stage.resolvable() {
+                resolvable.push(*stage_id);
+            }
+        }
+        for stage_id in &resolvable {
+            self.resolve_stage(*stage_id)?;
+        }
+        Ok(if resolvable.is_empty() {
+            vec![]
+        } else {
+            vec![QueryStageSchedulerEvent::JobUpdated(self.job_id.clone())]
+        })
+    }
+
     /// Convert unresolved stage to be resolved
     fn resolve_stage(&mut self, stage_id: usize) -> Result<bool> {
         if let Some(ExecutionStage::UnResolved(stage)) = self.stages.get(&stage_id) {
@@ -1800,9 +2095,11 @@ impl ExecutionGraph for StaticExecutionGraph {
                     executor_id,
                 })
                 .collect();
+            let output_links = stage.output_links.clone();
             let unresolved_stage = stage.to_unresolved(failure_reasons)?;
             self.stages
                 .insert(stage_id, ExecutionStage::UnResolved(unresolved_stage));
+            self.discard_stage_outputs(stage_id, &output_links);
             Ok(running_tasks)
         } else {
             warn!(
@@ -1889,6 +2186,7 @@ impl ExecutionGraph for StaticExecutionGraph {
                 queued_at: self.queued_at,
                 started_at: self.start_time,
                 ended_at: self.end_time,
+                pipelined_output_locations: vec![],
             })),
         };
 
@@ -2106,6 +2404,8 @@ impl ExecutionStageBuilder {
                 .stage_dependencies
                 .remove(&stage_id)
                 .unwrap_or_default();
+            // Complete from the start, and kept so rollback can restore them.
+            let external_inputs = external_inputs(stage.as_ref());
 
             let stage = if child_stages.is_empty() {
                 ExecutionStage::Resolved(ResolvedStage::new(
@@ -2113,18 +2413,20 @@ impl ExecutionStageBuilder {
                     0,
                     stage,
                     output_links,
-                    HashMap::new(),
+                    external_inputs,
                     HashSet::new(),
                     self.session_config.clone(),
                 ))
             } else {
-                ExecutionStage::UnResolved(UnresolvedStage::new(
+                let mut stage = UnresolvedStage::new(
                     stage_id,
                     stage,
                     output_links,
                     child_stages,
                     self.session_config.clone(),
-                ))
+                );
+                stage.inputs.extend(external_inputs);
+                ExecutionStage::UnResolved(stage)
             };
             execution_stages.insert(stage_id, stage);
         }
@@ -2147,6 +2449,10 @@ impl ExecutionPlanVisitor for ExecutionStageBuilder {
         {
             self.current_stage_id = shuffle_write.stage_id();
         } else if let Some(shuffle_write) = plan.downcast_ref::<SortShuffleWriterExec>() {
+            self.current_stage_id = shuffle_write.stage_id();
+        } else if let Some(shuffle_write) =
+            plan.downcast_ref::<PipelinedShuffleWriterExec>()
+        {
             self.current_stage_id = shuffle_write.stage_id();
         } else if let Some(unresolved_shuffle) =
             plan.downcast_ref::<UnresolvedShuffleExec>()
@@ -2247,11 +2553,46 @@ impl TaskDescription {
     }
 }
 
+/// The external (cache) inputs that stages not yet running wait for, with
+/// repeats. A stage that loses an input is rolled back from running, and a
+/// pipelined job's stages are resolved before it is placed, so a lost read can
+/// leave an unresolved or a resolved stage waiting.
+pub(crate) fn waiting_external_inputs(
+    stages: &HashMap<usize, ExecutionStage>,
+) -> impl Iterator<Item = usize> + '_ {
+    stages
+        .values()
+        .filter_map(|stage| match stage {
+            ExecutionStage::UnResolved(stage) => Some(&stage.inputs),
+            ExecutionStage::Resolved(stage) => Some(&stage.inputs),
+            _ => None,
+        })
+        .flatten()
+        .filter(|(id, output)| is_external_stage_id(**id) && !output.is_complete())
+        .map(|(id, _)| *id)
+}
+
+/// Records why `stage_id` failed. A reason saying it lost cache data is kept
+/// over a later failure's in the batch: the job's end drops the lost build
+/// only if its failure says so.
+fn record_stage_failure(
+    failed_stages: &mut HashMap<usize, String>,
+    stage_id: usize,
+    reason: String,
+) {
+    if !failed_stages
+        .get(&stage_id)
+        .is_some_and(|kept| kept.contains(CACHE_DATA_LOST))
+    {
+        failed_stages.insert(stage_id, reason);
+    }
+}
+
 pub(crate) fn partition_to_location(
     job_id: &JobId,
     map_partition_id: usize,
     stage_id: usize,
-    executor: &ExecutorMetadata,
+    executor: &Arc<ExecutorEndpoint>,
     shuffles: Vec<ShuffleWritePartition>,
 ) -> Vec<PartitionLocation> {
     shuffles
@@ -2284,92 +2625,35 @@ mod test {
     use crate::scheduler_server::event::QueryStageSchedulerEvent;
     use ballista_core::error::{BallistaError, Result};
     use ballista_core::serde::protobuf::{
-        self, ExecutionError, FailedTask, FetchPartitionError, IoError, JobStatus,
-        TaskKilled, failed_task, job_status, task_status,
-    };
-    use datafusion::common::tree_node::TreeNodeRecursion;
-    use datafusion::common::{DataFusionError, Result as DataFusionResult};
-    use datafusion::execution::TaskContext;
-    use datafusion::physical_expr::PhysicalExpr;
-    use datafusion::physical_plan::{
-        DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
-        SendableRecordBatchStream,
+        self, FailedTask, IoError, JobStatus, TaskKilled, failed_task, job_status,
+        task_status,
     };
 
+    use crate::cache::{EXTERNAL_STAGE_ID_BASE, is_external_stage_id};
     use crate::state::execution_graph::{
-        ExecutionGraph, execution_graph_from_bytes, execution_graph_to_bytes,
+        ExecutionGraph, StaticExecutionGraph, execution_graph_from_bytes,
+        execution_graph_to_bytes,
     };
     use crate::state::execution_stage::ExecutionStage;
+    use crate::state::execution_stage::StageOutput;
     use crate::test_utils::{
-        mock_completed_task, mock_executor, mock_failed_task,
-        revive_graph_and_complete_next_stage,
+        aggregation_logical_plan, drain_tasks, execution_failure, fail_plan_rewrites,
+        fetch_partition_failure, graph_from_physical, mock_completed_task, mock_executor,
+        mock_failed_task, revive_graph_and_complete_next_stage,
         revive_graph_and_complete_next_stage_with_executor, test_aggregation_plan,
         test_coalesce_plan, test_join_plan, test_two_aggregations_plan,
         test_union_all_plan, test_union_plan,
     };
+    use ballista_core::JobId;
+    use ballista_core::execution_plans::ShuffleReaderExec;
+    use ballista_core::extension::SessionConfigExt;
+    use ballista_core::serde::scheduler::{
+        ExecutorEndpoint, PartitionId, PartitionLocation, PartitionStats,
+    };
 
-    #[derive(Debug)]
-    struct FailingPlanRewriteExec {
-        input: Arc<dyn ExecutionPlan>,
-    }
-
-    impl DisplayAs for FailingPlanRewriteExec {
-        fn fmt_as(
-            &self,
-            _t: DisplayFormatType,
-            f: &mut std::fmt::Formatter,
-        ) -> std::fmt::Result {
-            write!(f, "FailingPlanRewriteExec")
-        }
-    }
-
-    impl ExecutionPlan for FailingPlanRewriteExec {
-        fn name(&self) -> &str {
-            "FailingPlanRewriteExec"
-        }
-
-        fn properties(&self) -> &Arc<PlanProperties> {
-            self.input.properties()
-        }
-
-        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-            vec![&self.input]
-        }
-
-        fn apply_expressions(
-            &self,
-            _f: &mut dyn FnMut(
-                &Arc<dyn PhysicalExpr>,
-            ) -> DataFusionResult<TreeNodeRecursion>,
-        ) -> DataFusionResult<TreeNodeRecursion> {
-            Ok(TreeNodeRecursion::Continue)
-        }
-
-        fn with_new_children(
-            self: Arc<Self>,
-            _children: Vec<Arc<dyn ExecutionPlan>>,
-        ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-            Err(DataFusionError::Internal(
-                "forced plan rewrite failure".to_owned(),
-            ))
-        }
-
-        fn execute(
-            &self,
-            partition: usize,
-            context: Arc<TaskContext>,
-        ) -> DataFusionResult<SendableRecordBatchStream> {
-            self.input.execute(partition, context)
-        }
-    }
-
-    fn fail_plan_rewrites(plan: &mut Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
-        let failing_plan: Arc<dyn ExecutionPlan> = Arc::new(FailingPlanRewriteExec {
-            input: Arc::clone(plan),
-        });
-        *plan = Arc::clone(&failing_plan);
-        failing_plan
-    }
+    use datafusion::physical_plan::union::UnionExec;
+    use datafusion::physical_plan::{ExecutionPlan, Partitioning};
+    use datafusion::prelude::{SessionConfig, SessionContext};
 
     #[tokio::test]
     async fn test_execution_graph_proto_round_trip() -> Result<()> {
@@ -2659,6 +2943,49 @@ mod test {
 
         for location in outputs {
             assert_eq!(location.executor_meta.host, "localhost2".to_owned());
+        }
+
+        Ok(())
+    }
+
+    /// A completed stage leaves one location per task per output partition.
+    /// All those from one status update must share the executor's address
+    /// rather than each hold a copy of it.
+    #[tokio::test]
+    async fn locations_from_one_status_update_share_their_executor() -> Result<()> {
+        let executor = mock_executor("executor-id1".to_string());
+        let mut graph = test_aggregation_plan(4).await;
+        graph.revive();
+
+        let mut statuses = vec![];
+        while let Some(task) = graph.pop_next_task(&executor.id)? {
+            statuses.push(mock_completed_task(task, &executor.id));
+        }
+        graph.update_task_status(&executor, statuses, 1, 1)?;
+
+        let ExecutionStage::Resolved(reader) = &graph.stages()[&2] else {
+            panic!("the stage reading the completed stage should be resolved");
+        };
+        let locations: Vec<_> = reader.inputs[&1]
+            .partition_locations
+            .values()
+            .flatten()
+            .collect();
+        // The fixture scans two partitions: two tasks, four outputs each.
+        assert_eq!(locations.len(), 8);
+        assert_eq!(
+            *locations[0].executor_meta,
+            ExecutorEndpoint {
+                id: "executor-id1".to_string(),
+                host: "localhost2".to_string(),
+                port: 8080,
+            }
+        );
+        for location in &locations {
+            assert!(Arc::ptr_eq(
+                &location.executor_meta,
+                &locations[0].executor_meta
+            ));
         }
 
         Ok(())
@@ -3050,17 +3377,8 @@ mod test {
         assert_eq!(agg_graph.available_tasks(), 4);
 
         // 3rd task in Stage 2 update comes very late due to runtime execution error.
-        let task_status = mock_failed_task(
-            task.unwrap(),
-            FailedTask {
-                error: "ExecutionError".to_string(),
-                retryable: false,
-                count_to_failures: false,
-                failed_reason: Some(failed_task::FailedReason::ExecutionError(
-                    ExecutionError {},
-                )),
-            },
-        );
+        let task_status =
+            mock_failed_task(task.unwrap(), execution_failure("ExecutionError"));
 
         // This long delayed failed task should not failure the stage/job and should not trigger any query stage events
         let query_stage_events =
@@ -3126,6 +3444,60 @@ mod test {
         Ok(())
     }
 
+    /// A stage rolled back after one of its tasks succeeded re-runs every task,
+    /// so it must drop that task's output: each final partition appears once.
+    #[tokio::test]
+    async fn test_rollback_discards_partial_final_outputs() -> Result<()> {
+        let executor2 = mock_executor("executor-id2".to_string());
+        let mut agg_graph = test_aggregation_plan(4).await;
+        revive_graph_and_complete_next_stage(&mut agg_graph)?;
+
+        // One final-stage task succeeds, another fails to fetch its input.
+        let ok = agg_graph.pop_next_task(&executor2.id)?.unwrap();
+        let lost = agg_graph.pop_next_task(&executor2.id)?.unwrap();
+        let statuses = vec![
+            mock_completed_task(ok, &executor2.id),
+            mock_failed_task(lost, wrapped_fetch_failed_task("executor-id1", 1, 0)),
+        ];
+        agg_graph.update_task_status(&executor2, statuses, 4, 4)?;
+
+        drain_tasks(&mut agg_graph)?;
+        assert!(agg_graph.is_successful());
+        assert_eq!(
+            location_keys(&agg_graph.output_locations()),
+            [(0, 0), (0, 1), (0, 2), (0, 3)]
+        );
+        Ok(())
+    }
+
+    /// The same for a stage feeding another, rolled back on executor loss: the
+    /// downstream stage reads each map partition once.
+    #[tokio::test]
+    async fn test_rollback_discards_partial_stage_outputs() -> Result<()> {
+        let executor2 = mock_executor("executor-id2".to_string());
+        let mut agg_graph = test_two_aggregations_plan(4).await;
+        revive_graph_and_complete_next_stage(&mut agg_graph)?;
+
+        // One Stage 2 task succeeds, then the executor holding its input is lost.
+        let ok = agg_graph.pop_next_task(&executor2.id)?.unwrap();
+        let statuses = vec![mock_completed_task(ok, &executor2.id)];
+        agg_graph.update_task_status(&executor2, statuses, 4, 4)?;
+        agg_graph.reset_stages_on_lost_executor("executor-id1")?;
+
+        drain_tasks(&mut agg_graph)?;
+        assert!(agg_graph.is_successful());
+        let Some(ExecutionStage::Successful(stage3)) = agg_graph.stages.get(&3) else {
+            panic!("Stage 3 should be successful");
+        };
+        assert_eq!(
+            location_keys(stage3.inputs[&2].partition_locations.values().flatten()),
+            (0..4)
+                .flat_map(|p| (0..4).map(move |m| (p, m)))
+                .collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_many_fetch_failures_in_one_stage() -> Result<()> {
         let executor1 = mock_executor("executor-id1".to_string());
@@ -3160,20 +3532,7 @@ mod test {
             if let Some(task) = agg_graph.pop_next_task(&executor3.id)? {
                 let task_status = mock_failed_task(
                     task,
-                    FailedTask {
-                        error: "FetchPartitionError".to_string(),
-                        retryable: false,
-                        count_to_failures: false,
-                        failed_reason: Some(
-                            failed_task::FailedReason::FetchPartitionError(
-                                FetchPartitionError {
-                                    executor_id: executor2.id.clone(),
-                                    map_stage_id: 2,
-                                    map_partition_id: part,
-                                },
-                            ),
-                        ),
-                    },
+                    fetch_partition_failure(&executor2.id, 2, part),
                 );
                 many_fetch_failure_status.push(task_status);
             }
@@ -3207,20 +3566,7 @@ mod test {
             if let Some(task1) = agg_graph.pop_next_task(&executor2.id)? {
                 let task_status1 = mock_failed_task(
                     task1.clone(),
-                    FailedTask {
-                        error: "FetchPartitionError".to_string(),
-                        retryable: false,
-                        count_to_failures: false,
-                        failed_reason: Some(
-                            failed_task::FailedReason::FetchPartitionError(
-                                FetchPartitionError {
-                                    executor_id: executor1.id.clone(),
-                                    map_stage_id: 1,
-                                    map_partition_id: 0,
-                                },
-                            ),
-                        ),
-                    },
+                    fetch_partition_failure(&executor1.id, 1, 0),
                 );
 
                 let stage_events =
@@ -3307,21 +3653,8 @@ mod test {
         let task_5 = agg_graph.pop_next_task(&executor3.id)?.unwrap();
 
         // Stage 3, 1st task failed due to FetchPartitionError(executor2)
-        let task_status_1 = mock_failed_task(
-            task_1,
-            FailedTask {
-                error: "FetchPartitionError".to_string(),
-                retryable: false,
-                count_to_failures: false,
-                failed_reason: Some(failed_task::FailedReason::FetchPartitionError(
-                    FetchPartitionError {
-                        executor_id: executor2.id.clone(),
-                        map_stage_id: 2,
-                        map_partition_id: 0,
-                    },
-                )),
-            },
-        );
+        let task_status_1 =
+            mock_failed_task(task_1, fetch_partition_failure(&executor2.id, 2, 0));
         agg_graph.update_task_status(&executor3, vec![task_status_1], 4, 4)?;
 
         // The Running stage is Stage 2 now
@@ -3331,21 +3664,8 @@ mod test {
         assert_eq!(agg_graph.available_tasks(), 5);
 
         // Stage 3, 2nd task failed due to FetchPartitionError(executor2)
-        let task_status_2 = mock_failed_task(
-            task_2,
-            FailedTask {
-                error: "FetchPartitionError".to_string(),
-                retryable: false,
-                count_to_failures: false,
-                failed_reason: Some(failed_task::FailedReason::FetchPartitionError(
-                    FetchPartitionError {
-                        executor_id: executor2.id.clone(),
-                        map_stage_id: 2,
-                        map_partition_id: 1,
-                    },
-                )),
-            },
-        );
+        let task_status_2 =
+            mock_failed_task(task_2, fetch_partition_failure(&executor2.id, 2, 1));
         // This task update should be ignored
         agg_graph.update_task_status(&executor3, vec![task_status_2], 4, 4)?;
         let running_stage = agg_graph.running_stages();
@@ -3354,21 +3674,8 @@ mod test {
         assert_eq!(agg_graph.available_tasks(), 5);
 
         // Stage 3, 3rd task failed due to FetchPartitionError(executor1)
-        let task_status_3 = mock_failed_task(
-            task_3,
-            FailedTask {
-                error: "FetchPartitionError".to_string(),
-                retryable: false,
-                count_to_failures: false,
-                failed_reason: Some(failed_task::FailedReason::FetchPartitionError(
-                    FetchPartitionError {
-                        executor_id: executor1.id.clone(),
-                        map_stage_id: 2,
-                        map_partition_id: 1,
-                    },
-                )),
-            },
-        );
+        let task_status_3 =
+            mock_failed_task(task_3, fetch_partition_failure(&executor1.id, 2, 1));
         // This task update should be handled because it has a different failure reason
         agg_graph.update_task_status(&executor3, vec![task_status_3], 4, 4)?;
         // Running stage is still Stage 2, but available tasks changed to 7
@@ -3388,21 +3695,8 @@ mod test {
         assert_eq!(agg_graph.available_tasks(), 3);
 
         // Stage 3, 4th task failed due to FetchPartitionError(executor1)
-        let task_status_4 = mock_failed_task(
-            task_4,
-            FailedTask {
-                error: "FetchPartitionError".to_string(),
-                retryable: false,
-                count_to_failures: false,
-                failed_reason: Some(failed_task::FailedReason::FetchPartitionError(
-                    FetchPartitionError {
-                        executor_id: executor1.id.clone(),
-                        map_stage_id: 2,
-                        map_partition_id: 1,
-                    },
-                )),
-            },
-        );
+        let task_status_4 =
+            mock_failed_task(task_4, fetch_partition_failure(&executor1.id, 2, 1));
         // This task update should be ignored because the same failure reason is already handled
         agg_graph.update_task_status(&executor3, vec![task_status_4], 4, 4)?;
         let running_stage = agg_graph.running_stages();
@@ -3422,21 +3716,8 @@ mod test {
         // Stage 3, the very long delayed 5th task failed due to FetchPartitionError(executor3)
         // Although the failure reason is new, but this task should be ignored
         // Because its map stage's new attempt is finished and this stage's new attempt is running
-        let task_status_5 = mock_failed_task(
-            task_5,
-            FailedTask {
-                error: "FetchPartitionError".to_string(),
-                retryable: false,
-                count_to_failures: false,
-                failed_reason: Some(failed_task::FailedReason::FetchPartitionError(
-                    FetchPartitionError {
-                        executor_id: executor3.id.clone(),
-                        map_stage_id: 2,
-                        map_partition_id: 1,
-                    },
-                )),
-            },
-        );
+        let task_status_5 =
+            mock_failed_task(task_5, fetch_partition_failure(&executor3.id, 2, 1));
         agg_graph.update_task_status(&executor3, vec![task_status_5], 4, 4)?;
         // Stage 3's new attempt is running
         let running_stage = agg_graph.running_stages();
@@ -3497,21 +3778,8 @@ mod test {
         let task_2 = agg_graph.pop_next_task(&executor3.id)?.unwrap();
 
         // Stage 3, 1st task failed due to FetchPartitionError(executor2)
-        let task_status_1 = mock_failed_task(
-            task_1,
-            FailedTask {
-                error: "FetchPartitionError".to_string(),
-                retryable: false,
-                count_to_failures: false,
-                failed_reason: Some(failed_task::FailedReason::FetchPartitionError(
-                    FetchPartitionError {
-                        executor_id: executor2.id.clone(),
-                        map_stage_id: 2,
-                        map_partition_id: 0,
-                    },
-                )),
-            },
-        );
+        let task_status_1 =
+            mock_failed_task(task_1, fetch_partition_failure(&executor2.id, 2, 0));
         agg_graph.update_task_status(&executor3, vec![task_status_1], 4, 4)?;
 
         // The Running stage is Stage 2 now
@@ -3529,21 +3797,8 @@ mod test {
         }
 
         // Stage 3, 2nd task failed due to FetchPartitionError(executor1)
-        let task_status_2 = mock_failed_task(
-            task_2,
-            FailedTask {
-                error: "FetchPartitionError".to_string(),
-                retryable: false,
-                count_to_failures: false,
-                failed_reason: Some(failed_task::FailedReason::FetchPartitionError(
-                    FetchPartitionError {
-                        executor_id: executor1.id.clone(),
-                        map_stage_id: 2,
-                        map_partition_id: 1,
-                    },
-                )),
-            },
-        );
+        let task_status_2 =
+            mock_failed_task(task_2, fetch_partition_failure(&executor1.id, 2, 1));
         task_status_vec.push(task_status_2);
 
         // TaskStatus of Stage 2 come together with Stage 3 delayed FetchFailure update.
@@ -3592,21 +3847,8 @@ mod test {
         // Run Stage 3
         // 1rd task in the Stage 3, failed due to FetchPartitionError(executor1)
         if let Some(task1) = agg_graph.pop_next_task(&executor3.id)? {
-            let task_status1 = mock_failed_task(
-                task1,
-                FailedTask {
-                    error: "FetchPartitionError".to_string(),
-                    retryable: false,
-                    count_to_failures: false,
-                    failed_reason: Some(failed_task::FailedReason::FetchPartitionError(
-                        FetchPartitionError {
-                            executor_id: executor1.id.clone(),
-                            map_stage_id: 2,
-                            map_partition_id: 0,
-                        },
-                    )),
-                },
-            );
+            let task_status1 =
+                mock_failed_task(task1, fetch_partition_failure(&executor1.id, 2, 0));
 
             let _stage_events =
                 agg_graph.update_task_status(&executor3, vec![task_status1], 4, 4)?;
@@ -3619,21 +3861,8 @@ mod test {
 
         // 1rd task in the Stage 2's new attempt, failed due to FetchPartitionError(executor1)
         if let Some(task1) = agg_graph.pop_next_task(&executor3.id)? {
-            let task_status1 = mock_failed_task(
-                task1,
-                FailedTask {
-                    error: "FetchPartitionError".to_string(),
-                    retryable: false,
-                    count_to_failures: false,
-                    failed_reason: Some(failed_task::FailedReason::FetchPartitionError(
-                        FetchPartitionError {
-                            executor_id: executor1.id.clone(),
-                            map_stage_id: 1,
-                            map_partition_id: 0,
-                        },
-                    )),
-                },
-            );
+            let task_status1 =
+                mock_failed_task(task1, fetch_partition_failure(&executor1.id, 1, 0));
             let _stage_events =
                 agg_graph.update_task_status(&executor3, vec![task_status1], 4, 4)?;
         }
@@ -3675,35 +3904,12 @@ mod test {
 
         // 2nd task in the Stage 2, failed due to FetchPartitionError
         let task2 = agg_graph.pop_next_task(&executor2.id)?.unwrap();
-        let task_status2 = mock_failed_task(
-            task2,
-            FailedTask {
-                error: "FetchPartitionError".to_string(),
-                retryable: false,
-                count_to_failures: false,
-                failed_reason: Some(failed_task::FailedReason::FetchPartitionError(
-                    FetchPartitionError {
-                        executor_id: executor1.id.clone(),
-                        map_stage_id: 1,
-                        map_partition_id: 0,
-                    },
-                )),
-            },
-        );
+        let task_status2 =
+            mock_failed_task(task2, fetch_partition_failure(&executor1.id, 1, 0));
 
         // 3rd task in the Stage 2, failed due to ExecutionError
         let task3 = agg_graph.pop_next_task(&executor2.id)?.unwrap();
-        let task_status3 = mock_failed_task(
-            task3,
-            FailedTask {
-                error: "ExecutionError".to_string(),
-                retryable: false,
-                count_to_failures: false,
-                failed_reason: Some(failed_task::FailedReason::ExecutionError(
-                    ExecutionError {},
-                )),
-            },
-        );
+        let task_status3 = mock_failed_task(task3, execution_failure("ExecutionError"));
 
         let stage_events = agg_graph.update_task_status(
             &executor2,
@@ -3809,13 +4015,345 @@ mod test {
         Ok(())
     }
 
-    fn drain_tasks(graph: &mut dyn ExecutionGraph) -> Result<()> {
-        let executor = mock_executor("executor-id1".to_string());
-        while let Some(task) = graph.pop_next_task(&executor.id)? {
-            let task_status = mock_completed_task(task, &executor.id);
-            graph.update_task_status(&executor, vec![task_status], 1, 1)?;
-        }
+    /// `(output partition, map partition)` of each location, sorted.
+    fn location_keys<'a>(
+        locations: impl IntoIterator<Item = &'a PartitionLocation>,
+    ) -> Vec<(usize, usize)> {
+        let mut keys = locations
+            .into_iter()
+            .map(|l| (l.partition_id.partition_id, l.map_partition_id))
+            .collect::<Vec<_>>();
+        keys.sort();
+        keys
+    }
 
+    /// A cache's location: partition `partition` of the build job's stage
+    /// `stage`, on `executor`.
+    fn external_location(
+        stage: usize,
+        partition: usize,
+        executor: &str,
+    ) -> PartitionLocation {
+        PartitionLocation {
+            map_partition_id: partition,
+            partition_id: PartitionId::new(&JobId::new("cache-job"), stage, partition),
+            executor_meta: Arc::new(ExecutorEndpoint {
+                id: executor.to_owned(),
+                host: "localhost".to_owned(),
+                port: 0,
+            }),
+            partition_stats: PartitionStats::default(),
+            path: String::new(),
+            file_id: Some(0),
+            is_sort_shuffle: false,
+        }
+    }
+
+    fn cache_reader_of(plan: &Arc<dyn ExecutionPlan>) -> Option<&ShuffleReaderExec> {
+        plan.downcast_ref::<ShuffleReaderExec>()
+            .filter(|reader| is_external_stage_id(reader.stage_id))
+            .or_else(|| plan.children().into_iter().find_map(cache_reader_of))
+    }
+
+    /// A job unioning an aggregation (its own stages) with a one-partition read
+    /// of a cache at `location`, with the stage reading both and its own input.
+    async fn graph_reading_a_cache(
+        location: PartitionLocation,
+    ) -> Result<(StaticExecutionGraph, usize, usize)> {
+        let ctx = SessionContext::new_with_config(
+            SessionConfig::new().with_target_partitions(2),
+        );
+        let logical = aggregation_logical_plan(2);
+        let aggregate = ctx
+            .state()
+            .create_physical_plan(&ctx.state().optimize(&logical)?)
+            .await?;
+        let reader = ShuffleReaderExec::try_new(
+            EXTERNAL_STAGE_ID_BASE,
+            vec![vec![location]],
+            aggregate.schema(),
+            Partitioning::UnknownPartitioning(1),
+        )?;
+        let plan = UnionExec::try_new(vec![aggregate, Arc::new(reader)])?;
+        let graph = graph_from_physical(plan, SessionConfig::new_with_ballista());
+        let (reading, own_input) = graph
+            .stages
+            .iter()
+            .find_map(|(id, stage)| match stage {
+                ExecutionStage::UnResolved(s) if cache_reader_of(&s.plan).is_some() => {
+                    let own = s.inputs.keys().find(|i| !is_external_stage_id(**i));
+                    Some((*id, *own?))
+                }
+                _ => None,
+            })
+            .expect("a stage reads the cache and its own input");
+        Ok((graph, reading, own_input))
+    }
+
+    /// A stage reads both its job's own shuffle output and a cache. Losing the
+    /// executor holding only the job's own output is ordinary recovery: the
+    /// stage rolls back, turning its cache reader back into a placeholder too,
+    /// and re-resolves with the reader restored from its registered input. A
+    /// late fetch failure for the cache, whose build stage id is the same as the
+    /// job's own input's, resets nothing. The job succeeds.
+    #[tokio::test]
+    async fn losing_own_shuffle_output_restores_the_cache_reader() -> Result<()> {
+        /// The own input's stage id, which the cache's build stage shares.
+        const OWN_INPUT: usize = 2;
+        let (mut graph, reading, own_input) =
+            graph_reading_a_cache(external_location(OWN_INPUT, 0, "executor-cache"))
+                .await?;
+        assert_eq!(own_input, OWN_INPUT);
+
+        // The job's own stages complete on executor 1, then a task of the stage
+        // reading both their output and the cache starts on executor 2.
+        revive_graph_and_complete_next_stage(&mut graph)?;
+        revive_graph_and_complete_next_stage(&mut graph)?;
+        graph.revive();
+        let executor2 = mock_executor("executor-id2".to_string());
+        let late_task = graph.pop_next_task(&executor2.id)?.unwrap();
+
+        // Executor 1 holds only the job's own output: ordinary recovery.
+        assert!(!graph.reads_external_data_on("executor-id1"));
+        graph.reset_stages_on_lost_executor("executor-id1")?;
+        let ExecutionStage::UnResolved(stage) = &graph.stages[&reading] else {
+            panic!("the stage reading the cache rolls back");
+        };
+        assert!(
+            cache_reader_of(&stage.plan).is_none(),
+            "its reader is a placeholder"
+        );
+
+        // The own input re-runs, one task on the cache's executor. The late
+        // task then fails fetching the cache, under the own input's stage id:
+        // the own task's output there is kept, not re-run.
+        revive_graph_and_complete_next_stage(&mut graph)?;
+        graph.revive();
+        let cache_executor = mock_executor("executor-cache".to_string());
+        let own_task = graph.pop_next_task(&cache_executor.id)?.unwrap();
+        let done = mock_completed_task(own_task, &cache_executor.id);
+        graph.update_task_status(&cache_executor, vec![done], 1, 1)?;
+        let pending = |graph: &StaticExecutionGraph| match &graph.stages[&own_input] {
+            ExecutionStage::Running(stage) => stage.available_tasks(),
+            _ => panic!("the own input is running"),
+        };
+        let before = pending(&graph);
+        let failed = mock_failed_task(
+            late_task,
+            wrapped_fetch_failed_task(&cache_executor.id, own_input, 0),
+        );
+        graph.update_task_status(&executor2, vec![failed], 1, 1)?;
+        assert_eq!(pending(&graph), before, "no own task re-runs");
+
+        drain_tasks(&mut graph)?;
+        assert!(graph.is_successful());
+        let ExecutionStage::Successful(stage) = &graph.stages[&reading] else {
+            panic!("the stage reading the cache succeeds");
+        };
+        let reader = cache_reader_of(&stage.plan).expect("the cache reader is restored");
+        assert!(
+            reader
+                .partition
+                .iter()
+                .flatten()
+                .all(|location| location.executor_meta.id == "executor-cache")
+        );
+        Ok(())
+    }
+
+    /// A stage reads its own stage 1, run on executor 1, and a cache built in
+    /// another job's stage `cache_stage`. A failed fetch naming a cache location
+    /// rolls the stage back to wait for a rebuild, even under a stage id of the
+    /// job's own, without re-running stage 1. One naming only the job's own
+    /// output re-runs stage 1 as usual, and one naming both does both.
+    #[rstest::rstest]
+    #[case::own_output_lost_on_the_cache_executor("executor-id1", 7, 3, false, true)]
+    #[case::both_lost_on_one_executor("executor-id1", 1, 0, true, true)]
+    #[tokio::test]
+    async fn a_failed_fetch_recovers_what_it_names(
+        #[case] cache_executor: &str,
+        #[case] cache_stage: usize,
+        #[case] cache_partition: usize,
+        #[case] cache_lost: bool,
+        #[case] own_lost: bool,
+    ) -> Result<()> {
+        let executor1 = mock_executor("executor-id1".to_string());
+        let mut agg_graph = test_aggregation_plan(4).await;
+        revive_graph_and_complete_next_stage(&mut agg_graph)?;
+        agg_graph.revive();
+        let Some(ExecutionStage::Running(stage)) = agg_graph.stages.get_mut(&2) else {
+            panic!("stage 2 should be running");
+        };
+        let location = external_location(cache_stage, cache_partition, cache_executor);
+        let mut output = StageOutput::new();
+        output.partition_locations.insert(0, vec![location]);
+        output.complete = true;
+        stage.inputs.insert(EXTERNAL_STAGE_ID_BASE, output);
+
+        // A stage 2 task fails to fetch partition 0 of stage 1 from the cache's
+        // executor.
+        let task = agg_graph.pop_next_task(&executor1.id)?.unwrap();
+        let failed =
+            mock_failed_task(task, wrapped_fetch_failed_task(cache_executor, 1, 0));
+        let events = agg_graph.update_task_status(&executor1, vec![failed], 4, 4)?;
+
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                QueryStageSchedulerEvent::JobRunningFailed { .. }
+            )),
+            "{events:?}"
+        );
+        let reported = events.iter().any(|event| {
+            matches!(event, QueryStageSchedulerEvent::ExternalInputLost { inputs, .. }
+                if inputs == &vec![EXTERNAL_STAGE_ID_BASE])
+        });
+        assert_eq!(reported, cache_lost, "{events:?}");
+        assert!(matches!(
+            agg_graph.stages.get(&2),
+            Some(ExecutionStage::UnResolved(_))
+        ));
+        let stage1_rerun = !matches!(
+            agg_graph.stages.get(&1),
+            Some(ExecutionStage::Successful(_))
+        );
+        assert_eq!(
+            stage1_rerun, own_lost,
+            "stage 1 re-runs only for its own loss"
+        );
+        Ok(())
+    }
+
+    /// Two stage 2 tasks fail fetching a cache from one executor in one batch.
+    /// The first removes every location there, so the second matches nothing;
+    /// it is the same loss: reported once, and stage 1 does not re-run, even
+    /// when the cache's build stage id is its.
+    #[rstest::rstest]
+    #[case::build_stage_not_an_input(3)]
+    #[case::build_stage_is_an_own_input(1)]
+    #[tokio::test]
+    async fn a_repeat_fetch_failure_for_lost_cache_data_only_rolls_back(
+        #[case] cache_stage: usize,
+    ) -> Result<()> {
+        let executor1 = mock_executor("executor-id1".to_string());
+        let mut graph = test_aggregation_plan(4).await;
+        revive_graph_and_complete_next_stage(&mut graph)?;
+        graph.revive();
+        let Some(ExecutionStage::Running(stage)) = graph.stages.get_mut(&2) else {
+            panic!("stage 2 should be running");
+        };
+        let mut output = StageOutput::new();
+        for partition in 0..2 {
+            let location = external_location(cache_stage, partition, "executor-cache");
+            output.partition_locations.insert(partition, vec![location]);
+        }
+        output.complete = true;
+        stage.inputs.insert(EXTERNAL_STAGE_ID_BASE, output);
+
+        let mut failed = vec![];
+        for partition in 0..2 {
+            let task = graph.pop_next_task(&executor1.id)?.unwrap();
+            let fetch =
+                wrapped_fetch_failed_task("executor-cache", cache_stage, partition);
+            failed.push(mock_failed_task(task, fetch));
+        }
+        let events = graph.update_task_status(&executor1, failed, 4, 4)?;
+
+        let reports = events
+            .iter()
+            .filter(|event| {
+                matches!(event, QueryStageSchedulerEvent::ExternalInputLost { inputs, .. }
+                    if inputs == &vec![EXTERNAL_STAGE_ID_BASE])
+            })
+            .count();
+        assert_eq!(reports, 1, "{events:?}");
+        assert!(matches!(
+            graph.stages.get(&2),
+            Some(ExecutionStage::UnResolved(_))
+        ));
+        assert!(
+            matches!(graph.stages.get(&1), Some(ExecutionStage::Successful(_))),
+            "stage 1 does not re-run"
+        );
+        Ok(())
+    }
+
+    /// The stage reading a cache loses its data after one of its tasks
+    /// finished: it rolls back and waits, no other stage re-runs, and once the
+    /// rebuild's locations are provided, in another partition count, it reads
+    /// them and the job succeeds, with each output partition once.
+    #[tokio::test]
+    async fn a_lost_cache_is_read_again_once_rebuilt() -> Result<()> {
+        let (mut graph, reading, _) =
+            graph_reading_a_cache(external_location(1, 0, "executor-cache")).await?;
+        revive_graph_and_complete_next_stage(&mut graph)?;
+        revive_graph_and_complete_next_stage(&mut graph)?;
+        graph.revive();
+        let executor2 = mock_executor("executor-id2".to_string());
+        let done = graph.pop_next_task(&executor2.id)?.unwrap();
+        let task = graph.pop_next_task(&executor2.id)?.unwrap();
+        let statuses = vec![
+            mock_completed_task(done, &executor2.id),
+            mock_failed_task(task, wrapped_fetch_failed_task("executor-cache", 1, 0)),
+        ];
+        let events = graph.update_task_status(&executor2, statuses, 4, 4)?;
+        assert!(events.iter().any(|event| matches!(
+            event,
+            QueryStageSchedulerEvent::ExternalInputLost { inputs, .. }
+                if inputs == &vec![EXTERNAL_STAGE_ID_BASE]
+        )));
+        assert!(matches!(
+            graph.stages[&reading],
+            ExecutionStage::UnResolved(_)
+        ));
+        assert_eq!(
+            graph.waiting_external_inputs(),
+            vec![EXTERNAL_STAGE_ID_BASE]
+        );
+        assert!(
+            graph
+                .stages
+                .iter()
+                .filter(|(id, _)| **id != reading)
+                .all(|(_, stage)| matches!(stage, ExecutionStage::Successful(_))),
+            "no stage of the job re-runs"
+        );
+
+        // Rebuilt in two partitions; the reader declares one.
+        let rebuilt = vec![
+            vec![external_location(4, 0, "executor-new")],
+            vec![external_location(4, 1, "executor-new")],
+        ];
+        let events = graph.resolve_external_input(EXTERNAL_STAGE_ID_BASE, rebuilt)?;
+        assert!(matches!(
+            events.as_slice(),
+            [QueryStageSchedulerEvent::JobUpdated(_)]
+        ));
+        drain_tasks(&mut graph)?;
+        assert!(graph.is_successful());
+        let ExecutionStage::Successful(stage) = &graph.stages[&reading] else {
+            panic!("the stage reading the cache succeeds");
+        };
+        let reader = cache_reader_of(&stage.plan).expect("the reader is restored");
+        assert_eq!(
+            reader.partition.len(),
+            1,
+            "the declared partition count holds"
+        );
+        let locations: Vec<_> = reader.partition.iter().flatten().collect();
+        assert_eq!(locations.len(), 2, "every rebuilt location is read once");
+        assert!(
+            locations
+                .iter()
+                .all(|loc| loc.executor_meta.id == "executor-new")
+        );
+        // The finished task's output from before the rollback is not kept:
+        // each task of the re-run is in the job's output once.
+        let keys = location_keys(&graph.output_locations());
+        assert_eq!(
+            keys,
+            (0..keys.len()).map(|task| (0, task)).collect::<Vec<_>>()
+        );
         Ok(())
     }
 }

@@ -21,13 +21,14 @@ use crate::execution_engine::DefaultExecutionEngine;
 use crate::execution_engine::ExecutionEngine;
 use crate::execution_engine::QueryStageExecutor;
 use crate::execution_loop::any_to_string;
-use crate::metrics::ExecutorMetricsCollector;
 use crate::metrics::LoggingMetricsCollector;
+use crate::metrics::{ExecutorMemoryMetrics, ExecutorMetricsCollector};
 use crate::runtime_cache::SessionRuntimeCache;
 use ballista_core::ConfigProducer;
 use ballista_core::JobId;
 use ballista_core::RuntimeProducer;
 use ballista_core::error::BallistaError;
+use ballista_core::execution_plans::PipelinedRegistry;
 use ballista_core::execution_plans::ShuffleReaderExec;
 use ballista_core::registry::BallistaFunctionRegistry;
 use ballista_core::serde::protobuf::{ExecutorRegistration, ShuffleWritePartition};
@@ -44,9 +45,10 @@ use futures::future::AbortHandle;
 use futures::task::AtomicWaker;
 use log::error;
 use log::warn;
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
@@ -264,6 +266,18 @@ pub struct Executor {
     /// `produce_runtime_for_session` reuses read-side state across a session's
     /// tasks; when `None`, each task builds a runtime from `runtime_producer`.
     session_runtime_cache: Option<Arc<dyn SessionRuntimeCache>>,
+
+    /// Executor-wide memory usage, sampled for heartbeats. Set when the
+    /// executor was started with memory metrics enabled.
+    memory_metrics: Option<ExecutorMemoryMetrics>,
+
+    /// Output partitions of the pipelined producer tasks running here, served
+    /// to consumers by the Flight service.
+    pipelined_registry: Arc<PipelinedRegistry>,
+
+    /// The runtime each pipelined job's tasks here share, by job id. See
+    /// [`Executor::produce_runtime_for_pipelined_task`].
+    pipelined_runtimes: Arc<parking_lot::Mutex<HashMap<String, Weak<RuntimeEnv>>>>,
 }
 
 impl Executor {
@@ -303,6 +317,7 @@ impl Executor {
         vcores: usize,
         execution_engine: Option<Arc<dyn ExecutionEngine>>,
     ) -> Self {
+        let pipelined_registry = Arc::new(PipelinedRegistry::new(metadata.id.clone()));
         Self {
             metadata,
             work_dir: work_dir.to_owned(),
@@ -316,6 +331,9 @@ impl Executor {
             execution_engine: execution_engine
                 .unwrap_or_else(|| Arc::new(DefaultExecutionEngine::new())),
             session_runtime_cache: None,
+            memory_metrics: None,
+            pipelined_registry,
+            pipelined_runtimes: Default::default(),
         }
     }
     /// Creates new Executor with default `ExecutionEngine`.
@@ -329,19 +347,16 @@ impl Executor {
         metrics_collector: Arc<dyn ExecutorMetricsCollector>,
         vcores: usize,
     ) -> Self {
-        Self {
+        Self::new(
             metadata,
-            work_dir: work_dir.to_owned(),
-            function_registry,
+            work_dir,
             runtime_producer,
             config_producer,
+            function_registry,
             metrics_collector,
             vcores,
-            abort_handles: Default::default(),
-            tasks_drained_waker: Default::default(),
-            execution_engine: Arc::new(DefaultExecutionEngine::new()),
-            session_runtime_cache: None,
-        }
+            None,
+        )
     }
 }
 
@@ -370,6 +385,22 @@ impl Executor {
         self
     }
 
+    /// Attaches (or clears) the executor-wide memory metrics reported in
+    /// heartbeats. It should be the same handle the memory pool policy
+    /// registers task pools with.
+    pub(crate) fn with_memory_metrics(
+        mut self,
+        metrics: Option<ExecutorMemoryMetrics>,
+    ) -> Self {
+        self.memory_metrics = metrics;
+        self
+    }
+
+    /// The executor-wide memory metrics, when memory metrics are enabled.
+    pub(crate) fn memory_metrics(&self) -> Option<&ExecutorMemoryMetrics> {
+        self.memory_metrics.as_ref()
+    }
+
     /// Produces the runtime for a task, reusing the session's shared read-side
     /// state when a session cache is attached; otherwise builds a runtime per
     /// task via the `runtime_producer`. `vcores_consumed` is the number of
@@ -387,9 +418,36 @@ impl Executor {
         }
     }
 
-    /// Creates a default [`SessionConfig`] using the configured config producer.
+    /// Produces the runtime for a task of the pipelined job `job_id`.
+    ///
+    /// A pipelined job's tasks on this executor run at the same time, on one
+    /// reservation of `reserved_vcores`. So they share one runtime, and with it
+    /// one memory pool sized by that reservation: pools sized task by task
+    /// would add up to more than the executor's memory.
+    pub fn produce_runtime_for_pipelined_task(
+        &self,
+        job_id: &str,
+        session_id: &str,
+        config: &SessionConfig,
+        reserved_vcores: u32,
+    ) -> datafusion::error::Result<Arc<RuntimeEnv>> {
+        let mut runtimes = self.pipelined_runtimes.lock();
+        if let Some(runtime) = runtimes.get(job_id).and_then(Weak::upgrade) {
+            return Ok(runtime);
+        }
+        // Forget jobs whose tasks here have all finished.
+        runtimes.retain(|_, runtime| runtime.strong_count() > 0);
+        let runtime =
+            self.produce_runtime_for_session(session_id, config, reserved_vcores)?;
+        runtimes.insert(job_id.to_owned(), Arc::downgrade(&runtime));
+        Ok(runtime)
+    }
+
+    /// Creates a default [`SessionConfig`] using the configured config producer,
+    /// with this executor's pipelined registry attached: that is how a task's
+    /// pipelined writer and readers find it.
     pub fn produce_config(&self) -> SessionConfig {
-        (self.config_producer)()
+        (self.config_producer)().with_extension(self.pipelined_registry.clone())
     }
 
     /// Execute one partition of a query stage and persist the result to disk in IPC format. On
@@ -575,6 +633,29 @@ impl Executor {
         &self.work_dir
     }
 
+    /// The output partitions of the pipelined producer tasks running on this
+    /// executor.
+    pub fn pipelined_registry(&self) -> &Arc<PipelinedRegistry> {
+        &self.pipelined_registry
+    }
+
+    /// Forgets the pipelined outputs of `job_id`, or of just `stage_ids` when
+    /// given, once the scheduler has cleaned the job up. Removing the whole job
+    /// also drops the state the execution engine keeps for it, such as cached
+    /// broadcast reads.
+    pub fn remove_pipelined_job_data(&self, job_id: &JobId, stage_ids: &[u32]) {
+        if stage_ids.is_empty() {
+            self.pipelined_registry.remove_job(job_id);
+            self.pipelined_runtimes.lock().remove(job_id.as_str());
+            self.execution_engine.remove_job(job_id.as_str());
+        } else {
+            for stage_id in stage_ids {
+                self.pipelined_registry
+                    .remove_stage(job_id, *stage_id as usize);
+            }
+        }
+    }
+
     /// Returns the number of tasks on this executor that have not ended,
     /// including those still waiting for a vcore.
     pub fn active_task_count(&self) -> usize {
@@ -589,12 +670,12 @@ mod test {
     use crate::runtime_cache::{
         DefaultSessionRuntimeCache, MemoryPoolPolicy, SessionRuntimeCache,
     };
+    use crate::test_util::{fresh_runtime_producer, test_executor};
     use ballista_core::RuntimeProducer;
     use ballista_core::error::BallistaError;
     use ballista_core::execution_plans::ShuffleWriterExec;
-    use ballista_core::serde::protobuf::{ExecutorRegistration, ShuffleWritePartition};
+    use ballista_core::serde::protobuf::ShuffleWritePartition;
     use ballista_core::serde::scheduler::TaskKey;
-    use ballista_core::utils::default_config_producer;
     use datafusion::arrow::datatypes::{Schema, SchemaRef};
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::common::tree_node::TreeNodeRecursion;
@@ -613,14 +694,17 @@ mod test {
     use futures::task::{ArcWake, waker_ref};
     use std::future::Future;
     use std::pin::Pin;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Weak};
     use std::task::{Context, Poll};
     use std::time::Duration;
     use tempfile::TempDir;
 
     /// A RecordBatchStream that will never terminate
-    struct NeverendingRecordBatchStream;
+    struct NeverendingRecordBatchStream {
+        /// Keeps the operator's `refs` count up while this stream is alive.
+        _refs: Arc<()>,
+    }
 
     #[derive(Default)]
     struct WakeCounter(AtomicUsize);
@@ -652,11 +736,15 @@ mod test {
     #[derive(Debug)]
     pub struct NeverendingOperator {
         properties: Arc<PlanProperties>,
+        /// This operator and every stream it opens hold a clone of this `Arc`.
+        /// A test watches it through a `Weak`.
+        refs: Arc<()>,
     }
 
     impl NeverendingOperator {
         fn new() -> Self {
             NeverendingOperator {
+                refs: Arc::default(),
                 properties: Arc::new(PlanProperties::new(
                     datafusion::physical_expr::EquivalenceProperties::new(Arc::new(
                         Schema::empty(),
@@ -721,7 +809,9 @@ mod test {
             _partition: usize,
             _context: Arc<TaskContext>,
         ) -> datafusion::common::Result<SendableRecordBatchStream> {
-            Ok(Box::pin(NeverendingRecordBatchStream))
+            Ok(Box::pin(NeverendingRecordBatchStream {
+                _refs: self.refs.clone(),
+            }))
         }
     }
 
@@ -731,40 +821,32 @@ mod test {
     /// Builds an executor over `work_dir`, along with the session context whose
     /// runtime its tasks run on.
     fn never_ending_executor(work_dir: &str) -> (Arc<Executor>, SessionContext) {
-        let executor_registration = ExecutorRegistration {
-            id: "executor".to_string(),
-            ..Default::default()
-        };
-        let config_producer = Arc::new(default_config_producer);
         let ctx = SessionContext::new();
         let runtime_env = ctx.runtime_env().clone();
         let runtime_producer: RuntimeProducer =
             Arc::new(move |_| Ok(runtime_env.clone()));
 
-        let executor = Arc::new(Executor::new_basic(
-            executor_registration,
-            work_dir,
-            runtime_producer,
-            config_producer,
-            2,
-        ));
+        let executor = Arc::new(test_executor(work_dir, runtime_producer, 2));
 
         (executor, ctx)
     }
 
     /// Spawns a task that never yields a batch on a separate fiber. The returned
     /// channel fires once `execute_query_stage` has unwound, which is after it has
-    /// removed its own abort handle.
+    /// removed its own abort handle. The returned `Weak` counts the task's input
+    /// operator and every stream opened from it.
     fn spawn_never_ending_task(
         executor: &Arc<Executor>,
         ctx: &SessionContext,
         work_dir: &str,
         key: TaskKey,
-    ) -> tokio::sync::oneshot::Receiver<TaskOutcome> {
+    ) -> (tokio::sync::oneshot::Receiver<TaskOutcome>, Weak<()>) {
+        let input = NeverendingOperator::new();
+        let input_refs = Arc::downgrade(&input.refs);
         let shuffle_write = ShuffleWriterExec::try_new(
             key.job_id.clone(),
             key.stage_id,
-            Arc::new(NeverendingOperator::new()),
+            Arc::new(input),
             work_dir.to_string(),
         )
         .expect("creating shuffle writer");
@@ -781,7 +863,7 @@ mod test {
             sender.send(task_result).expect("sending result");
         });
 
-        receiver
+        (receiver, input_refs)
     }
 
     /// A task is only registered once it starts executing, so poll until the
@@ -797,6 +879,22 @@ mod test {
         assert_eq!(executor.active_task_count(), expected);
     }
 
+    /// Waits until `refs` has `expected` strong references, and fails after
+    /// 10 seconds.
+    async fn assert_strong_count_reaches<T>(refs: &Weak<T>, expected: usize) {
+        let reached = tokio::time::timeout(Duration::from_secs(10), async {
+            while refs.strong_count() != expected {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            reached.is_ok(),
+            "expected {expected} strong references, got {}",
+            refs.strong_count()
+        );
+    }
+
     /// Awaits a cancelled task's unwind and asserts it reported failure.
     async fn await_cancelled_task(receiver: tokio::sync::oneshot::Receiver<TaskOutcome>) {
         tokio::time::timeout(Duration::from_secs(5), receiver)
@@ -808,13 +906,14 @@ mod test {
 
     #[tokio::test]
     async fn test_task_cancellation() {
-        let work_dir = TempDir::new().unwrap().path().to_str().unwrap().to_string();
-        let (executor, ctx) = never_ending_executor(&work_dir);
+        let temp_dir = TempDir::new().unwrap();
+        let work_dir = temp_dir.path().to_str().unwrap();
+        let (executor, ctx) = never_ending_executor(work_dir);
 
-        let receiver = spawn_never_ending_task(
+        let (receiver, input_refs) = spawn_never_ending_task(
             &executor,
             &ctx,
-            &work_dir,
+            work_dir,
             TaskKey {
                 job_id: "job-id".into(),
                 stage_id: 1,
@@ -822,6 +921,8 @@ mod test {
             },
         );
         await_active_task_count(&executor, 1).await;
+        // The operator and the one stream the shuffle write opened from it.
+        assert_strong_count_reaches(&input_refs, 2).await;
 
         let wake_counter = Arc::new(WakeCounter::default());
         let waker = waker_ref(&wake_counter);
@@ -837,6 +938,9 @@ mod test {
         assert_eq!(executor.active_task_count(), 1);
 
         await_cancelled_task(receiver).await;
+        // A cancelled task used to keep its shuffle write running and holding
+        // the input stream after the task had already reported failure.
+        assert_strong_count_reaches(&input_refs, 0).await;
 
         assert_eq!(wake_counter.0.load(Ordering::SeqCst), 1);
         assert_eq!(tasks_drained.as_mut().poll(&mut context), Poll::Ready(()));
@@ -844,23 +948,24 @@ mod test {
 
     #[tokio::test]
     async fn test_tasks_drained_waits_for_last_task() {
-        let work_dir = TempDir::new().unwrap().path().to_str().unwrap().to_string();
-        let (executor, ctx) = never_ending_executor(&work_dir);
+        let temp_dir = TempDir::new().unwrap();
+        let work_dir = temp_dir.path().to_str().unwrap();
+        let (executor, ctx) = never_ending_executor(work_dir);
 
-        let first = spawn_never_ending_task(
+        let (first, _) = spawn_never_ending_task(
             &executor,
             &ctx,
-            &work_dir,
+            work_dir,
             TaskKey {
                 job_id: "job-id".into(),
                 stage_id: 1,
                 task_id: 0,
             },
         );
-        let second = spawn_never_ending_task(
+        let (second, _) = spawn_never_ending_task(
             &executor,
             &ctx,
-            &work_dir,
+            work_dir,
             TaskKey {
                 job_id: "job-id".into(),
                 stage_id: 1,
@@ -906,29 +1011,16 @@ mod test {
 
     #[test]
     fn produce_runtime_for_session_shares_read_side_state() {
-        let executor_registration = ExecutorRegistration {
-            id: "executor".to_string(),
-            ..Default::default()
-        };
-        let config_producer = Arc::new(default_config_producer);
-
         // A base producer that builds a fresh env each call, plus an identity
         // pool policy, so shared read-side state is observable via ptr equality.
-        let base_producer: RuntimeProducer =
-            Arc::new(|_| Ok(Arc::new(RuntimeEnv::default())));
+        let base_producer = fresh_runtime_producer();
         let identity: MemoryPoolPolicy = Arc::new(|base, _, _| Ok(base));
         let cache: Arc<dyn SessionRuntimeCache> = Arc::new(
             DefaultSessionRuntimeCache::new(base_producer.clone(), identity, 4),
         );
 
-        let executor = Executor::new_basic(
-            executor_registration,
-            "/tmp",
-            base_producer,
-            config_producer,
-            2,
-        )
-        .with_session_runtime_cache(Some(cache));
+        let executor = test_executor("/tmp", base_producer, 2)
+            .with_session_runtime_cache(Some(cache));
 
         let cfg = SessionConfig::new();
         let e1 = executor.produce_runtime_for_session("s1", &cfg, 1).unwrap();
@@ -941,26 +1033,51 @@ mod test {
 
     #[test]
     fn produce_runtime_for_session_falls_back_without_cache() {
-        let executor_registration = ExecutorRegistration {
-            id: "executor".to_string(),
-            ..Default::default()
-        };
-        let config_producer = Arc::new(default_config_producer);
-        let base_producer: RuntimeProducer =
-            Arc::new(|_| Ok(Arc::new(RuntimeEnv::default())));
-
         // No cache attached: each call builds a fresh env.
-        let executor = Executor::new_basic(
-            executor_registration,
-            "/tmp",
-            base_producer,
-            config_producer,
-            2,
-        );
+        let executor = test_executor("/tmp", fresh_runtime_producer(), 2);
 
         let cfg = SessionConfig::new();
         let e1 = executor.produce_runtime_for_session("s1", &cfg, 1).unwrap();
         let e2 = executor.produce_runtime_for_session("s1", &cfg, 1).unwrap();
         assert!(!Arc::ptr_eq(&e1.cache_manager, &e2.cache_manager));
+    }
+
+    #[test]
+    fn pipelined_tasks_of_a_job_share_one_runtime_sized_by_its_reservation() {
+        let base_producer = fresh_runtime_producer();
+        // Records the vcores each new pool is sized for.
+        let sized: Arc<std::sync::Mutex<Vec<u32>>> = Default::default();
+        let recorder = sized.clone();
+        let policy: MemoryPoolPolicy = Arc::new(move |_, _, vcores| {
+            recorder.lock().unwrap().push(vcores);
+            Ok(Arc::new(RuntimeEnv::default()))
+        });
+        let cache: Arc<dyn SessionRuntimeCache> = Arc::new(
+            DefaultSessionRuntimeCache::new(base_producer.clone(), policy, 4),
+        );
+        let executor = test_executor("/tmp", base_producer, 4)
+            .with_session_runtime_cache(Some(cache));
+
+        let cfg = SessionConfig::new();
+        let first = executor
+            .produce_runtime_for_pipelined_task("job1", "s", &cfg, 3)
+            .unwrap();
+        let second = executor
+            .produce_runtime_for_pipelined_task("job1", "s", &cfg, 3)
+            .unwrap();
+        let other = executor
+            .produce_runtime_for_pipelined_task("job2", "s", &cfg, 1)
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(!Arc::ptr_eq(&first, &other));
+        assert_eq!(*sized.lock().unwrap(), vec![3, 1]);
+
+        // Once the job's tasks here have finished, its runtime is gone, and
+        // a later task gets a new one.
+        drop((first, second));
+        let _again = executor
+            .produce_runtime_for_pipelined_task("job1", "s", &cfg, 3)
+            .unwrap();
+        assert_eq!(*sized.lock().unwrap(), vec![3, 1, 3]);
     }
 }

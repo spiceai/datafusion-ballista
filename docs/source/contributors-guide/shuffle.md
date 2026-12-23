@@ -19,7 +19,7 @@
 
 # Shuffle Design
 
-Ballista uses a **blocking shuffle**: a query stage runs to completion and
+Ballista uses a **staged shuffle**: a query stage runs to completion and
 materializes its output to local storage before any downstream stage starts. This
 is the same model Apache Spark uses, and it is deliberately different from the
 **pipelined shuffle** used by engines such as [Apache Flink],
@@ -71,7 +71,7 @@ that one fact.
 
 ### Producers and consumers never compete for vcores
 
-Each executor advertises a fixed number of vcores. Under a blocking
+Each executor advertises a fixed number of vcores. Under a staged
 shuffle, a stage's tasks hold vcores only while that stage runs, so a stage with
 1000 tasks executes perfectly well on a cluster with 32 vcores — the scheduler
 simply feeds tasks in as vcores free up.
@@ -85,7 +85,7 @@ the whole pipeline region, provision workers on demand, or fall back to
 materialization under pressure.
 
 Ballista's ability to run a query far wider than the cluster is a direct
-consequence of blocking.
+consequence of staging.
 
 ### Failures cost a task, not a query
 
@@ -125,7 +125,7 @@ and one that never does.
 
 ### The filesystem absorbs producer/consumer skew
 
-In a blocking shuffle, the buffer between stages is the disk. A producer never
+In a staged shuffle, the buffer between stages is the disk. A producer never
 waits for a consumer: it writes its output, reports, and releases its vcores. That
 decoupling is what lets the sort-based writer bound its own memory by spilling
 and still guarantee forward progress.
@@ -134,7 +134,7 @@ In a pipelined shuffle, the buffer is memory plus network, and backpressure is
 end-to-end. A slow consumer stalls its producer, which holds its vcores and its
 working set while stalled. Shuffles far larger than cluster memory — the case
 Ballista is built for — need either a spill path or a remote shuffle service to
-stay safe, which is most of the blocking machinery reintroduced.
+stay safe, which is most of the staged machinery reintroduced.
 
 Note that Ballista does apply backpressure on the _read_ side: the shuffle
 governor (`ballista.shuffle.reader.max_bytes_in_flight` and
@@ -220,13 +220,13 @@ The trade-off is real, and it is worth stating plainly.
   RAM-backed filesystem and never touch one — but the space has to exist
   somewhere, and today that somewhere is attached to the executor rather than
   to a shuffle service.
-- **No path to streaming.** A blocking barrier cannot express an unbounded
+- **No path to streaming.** A staged barrier cannot express an unbounded
   input. Any future support for continuous queries would need a different
   exchange model.
 
 ## Choosing a model
 
-| Workload                                          | Blocking (Ballista)  | Pipelined                            |
+| Workload                                          | Staged (Ballista)    | Pipelined                            |
 | ------------------------------------------------- | -------------------- | ------------------------------------ |
 | Interactive queries, seconds, small intermediates | Slower               | Faster                               |
 | Large batch and ETL, intermediates exceeding RAM  | Designed for it      | Needs spill or a shuffle service     |
@@ -262,13 +262,12 @@ behavior it would be config-gated, leaving today's model as the default:
   where it does not ([#1151], [#2003]).
 - **In-memory shuffle.** Small intermediates are written and read back through
   the filesystem regardless of size. Keeping them in a bounded in-memory buffer,
-  spilling to files only once the buffer is exceeded, would remove most of the
-  write amplification for short queries while leaving the durable path in place
-  for the ones that need it. This looks like the largest single win available:
-  simply pointing `work_dir` at a RAM disk large enough to hold the whole
-  shuffle already recovers a large share of the TPC-H gap against a pipelined
-  engine, which says the cost being paid there is the filesystem round trip
-  rather than the barrier itself ([#2318]).
+  spilling to files only once the buffer is exceeded, would remove that write
+  amplification for short queries while leaving the durable path in place for
+  the ones that need it. How much it buys is still open. A prototype that kept
+  sort-shuffle output in memory measured neutral at a 1 GiB budget and about 5%
+  faster at 12 GiB on TPC-H SF10, but the passthrough writer, including every
+  query's final stage, still went through files ([#2317], [#2318]).
 - **A cheaper shuffle format.** The write side currently produces a file per
   output partition per task and a metadata round-trip per partition, which is a
   lot of small files and small reads at high partition counts. Writing one
@@ -293,6 +292,7 @@ properties above it preserves and which it trades away.
 [#1151]: https://github.com/apache/datafusion-ballista/issues/1151
 [#1539]: https://github.com/apache/datafusion-ballista/issues/1539
 [#2003]: https://github.com/apache/datafusion-ballista/issues/2003
+[#2317]: https://github.com/apache/datafusion-ballista/pull/2317
 [#2318]: https://github.com/apache/datafusion-ballista/issues/2318
 [#2319]: https://github.com/apache/datafusion-ballista/issues/2319
 [#2320]: https://github.com/apache/datafusion-ballista/issues/2320

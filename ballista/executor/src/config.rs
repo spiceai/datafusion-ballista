@@ -104,6 +104,9 @@ pub struct Config {
         help = "How long to try connecting to scheduler before failing. Set to zero to fail after first attempt."
     )]
     pub scheduler_connect_timeout_seconds: u16,
+    /// Maximum time in seconds for executor graceful shutdown (0 = wait indefinitely).
+    #[arg(long, default_value_t = 10)]
+    pub graceful_shutdown_timeout_seconds: u64,
     /// Directory for storing temporary shuffle data and IPC files.
     #[arg(long, help = "Directory for temporary IPC files")]
     pub work_dir: Option<String>,
@@ -191,7 +194,7 @@ pub struct Config {
     #[arg(
         long,
         default_value_t = 60,
-        help = "The heartbeat interval in seconds to the scheduler for push-based task scheduling."
+        help = "The heartbeat interval in seconds to the scheduler. Pull-based executors also send heartbeats, to report metrics and status; polling for work keeps them alive."
     )]
     pub executor_heartbeat_interval_seconds: u64,
     /// Specifying which metrics should be collected and sent to scheduler
@@ -222,13 +225,25 @@ pub struct Config {
         help = "Fraction (0-1] of detected memory for the auto pool. Default 0.70. Ignored if --memory-pool-size is set."
     )]
     pub memory_pool_fraction: f64,
-    /// Maximum number of sessions whose shared runtime state (object-store
-    /// clients, Parquet footer cache) is retained on the executor (LRU). `0`
-    /// disables caching.
+    /// Maximum disk space spill files may use, per session runtime (shared by
+    /// that session's tasks). When unset, defaults to the larger of the work
+    /// dir filesystem's free space at startup and DataFusion's 100 GB default.
+    /// Accepts the same values as `--memory-pool-size`.
+    #[arg(
+        long,
+        value_parser = parse_memory_pool_size,
+        help = "Max disk space for spill files per session runtime (e.g. \"1TB\"). Unset = the larger of the work dir's free space at startup and DataFusion's 100GB default."
+    )]
+    pub max_temp_directory_size: Option<u64>,
+    /// Maximum number of (session, config fingerprint) entries whose shared
+    /// runtime state (object-store clients, Parquet footer cache) is retained
+    /// on the executor (LRU). A session that changes its extension config
+    /// mid-session uses one entry per distinct fingerprint. `0` disables
+    /// caching.
     #[arg(
         long,
         default_value_t = 16,
-        help = "Max number of sessions whose shared runtime state (object-store clients, Parquet footer cache) is retained on the executor (LRU). 0 disables caching."
+        help = "Max number of (session, config fingerprint) entries whose shared runtime state (object-store clients, Parquet footer cache) is retained on the executor (LRU). A session that changes its extension config mid-session uses one entry per distinct fingerprint. 0 disables caching."
     )]
     pub session_runtime_cache_capacity: usize,
     /// Number of seconds an established client connection is cached while idle
@@ -264,6 +279,7 @@ impl TryFrom<Config> for ExecutorProcessConfig {
             scheduler_host: opt.scheduler_host,
             scheduler_port: opt.scheduler_port,
             scheduler_connect_timeout_seconds: opt.scheduler_connect_timeout_seconds,
+            graceful_shutdown_timeout_seconds: opt.graceful_shutdown_timeout_seconds,
             vcores,
             task_scheduling_policy: opt.task_scheduling_policy,
             work_dir: opt.work_dir,
@@ -279,6 +295,7 @@ impl TryFrom<Config> for ExecutorProcessConfig {
             metric_collection_policy: opt.metric_collection_policy,
             memory_pool_size: opt.memory_pool_size,
             memory_pool_fraction: opt.memory_pool_fraction,
+            max_temp_directory_size: opt.max_temp_directory_size,
             session_runtime_cache_capacity: opt.session_runtime_cache_capacity,
             client_ttl: opt.client_ttl,
             override_execution_engine: None,

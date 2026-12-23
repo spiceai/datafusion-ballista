@@ -16,14 +16,15 @@
 // under the License.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ballista_core::error::Result;
+use ballista_core::error::{BallistaError, Result};
 use ballista_core::event_loop::{EventLoop, EventSender};
 use ballista_core::serde::BallistaCodec;
 use ballista_core::serde::protobuf::TaskStatus;
+use ballista_core::shutdown::Shutdown;
 use ballista_core::{JobId, JobStatusSubscriber};
-use tokio::sync::broadcast;
 
 use datafusion::execution::context::SessionState;
 use datafusion::logical_expr::LogicalPlan;
@@ -36,14 +37,16 @@ use ferroid::futures::SnowflakeGeneratorAsyncTokioExt;
 use ferroid::generator::AtomicSnowflakeGenerator;
 use ferroid::id::SnowflakeMastodonId;
 use ferroid::time::MonotonicClock;
+use tokio::sync::broadcast;
 
+use crate::cache::{contains_cache, strip_caches};
 use crate::cluster::{BallistaCluster, ClusterStateEventStream, JobStateEventStream};
 use crate::config::SchedulerConfig;
 use crate::metrics::SchedulerMetricsCollector;
 use ballista_core::serde::scheduler::{ExecutorData, ExecutorMetadata};
 use log::{debug, error, info, warn};
 
-use crate::scheduler_server::event::{QueryStageSchedulerEvent, SubmitPlan};
+use crate::scheduler_server::event::{Admission, QueryStageSchedulerEvent, SubmitPlan};
 use crate::scheduler_server::query_stage_scheduler::QueryStageScheduler;
 
 use crate::state::SchedulerState;
@@ -96,7 +99,7 @@ pub trait JobIdGenerator: Sync + Send {
 
 /// A monotonically increasing sortable snowflake job id generator
 /// which does not capture machine id as part result.
-struct DefaultJobGenerator {
+pub(crate) struct DefaultJobGenerator {
     generator: AtomicSnowflakeGenerator<SnowflakeMastodonId, MonotonicClock>,
 }
 
@@ -119,6 +122,14 @@ impl JobIdGenerator for DefaultJobGenerator {
         let id = self.generator.next_id_async().await;
         id.encode().to_string()
     }
+}
+
+/// The error for a new job at a scheduler that is shutting down: an
+/// `Unavailable` status, so a client knows to submit elsewhere or retry.
+fn shutting_down() -> BallistaError {
+    BallistaError::GrpcError(Box::new(tonic::Status::unavailable(
+        "the scheduler is shutting down and is not accepting new jobs",
+    )))
 }
 
 /// The main scheduler server that coordinates distributed query execution.
@@ -152,6 +163,12 @@ pub struct SchedulerServer<T: 'static + AsLogicalPlan, U: 'static + AsExecutionP
     /// Subscribers can receive notifications when jobs change state by calling
     /// `subscribe_job_updates()`.
     job_state_sender: broadcast::Sender<job_state_event::JobStateEvent>,
+    /// Broadcasts the shutdown signal to the dead-executor reaper and, via
+    /// [`subscribe_for_shutdown`](Self::subscribe_for_shutdown), to the serving future.
+    shutdown_tx: broadcast::Sender<()>,
+    /// Set once the scheduler is shutting down: it keeps serving the jobs it
+    /// has, but takes no new ones and reports itself not ready.
+    draining: Arc<AtomicBool>,
 }
 
 impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerServer<T, U> {
@@ -246,10 +263,8 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerServer<T
             query_stage_scheduler.clone(),
         );
 
-        let generator = config
-            .job_id_generator
-            .clone()
-            .unwrap_or_else(|| Arc::new(DefaultJobGenerator::default()));
+        // The state's generator, which also names cache build jobs.
+        let generator = state.job_id_generator.clone();
 
         info!("Scheduler id: {scheduler_id}");
         info!("Scheduler callback endpoint: {scheduler_endpoint}");
@@ -265,11 +280,62 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerServer<T
             config,
             generator,
             job_state_sender,
+            shutdown_tx: broadcast::channel(1).0,
+            draining: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Returns a handle that resolves once [`trigger_shutdown`](Self::trigger_shutdown) is called.
+    ///
+    /// Callers that never call `trigger_shutdown` (e.g. tests, the standalone
+    /// scheduler, embedders that manage their own lifecycle) see no behavior
+    /// change: the returned handle simply never resolves.
+    ///
+    /// Must be called *before* `trigger_shutdown`: the underlying broadcast
+    /// isn't latched, so a handle obtained after the signal has already been
+    /// sent waits forever rather than resolving immediately. Every current
+    /// caller subscribes at startup, well before shutdown, so this isn't a
+    /// live bug, but it's a sharp edge for future callers.
+    pub fn subscribe_for_shutdown(&self) -> Shutdown {
+        Shutdown::new(self.shutdown_tx.subscribe())
+    }
+
+    /// Signals the dead-executor reaper and the serving future to shut down
+    /// gracefully. The event loop and the other background tasks keep running
+    /// until the process exits.
+    ///
+    /// Safe to call more than once: later calls broadcast again, which every
+    /// current receiver simply ignores once it has already seen one signal.
+    pub fn trigger_shutdown(&self) {
+        let _ = self.shutdown_tx.send(());
+    }
+
+    /// Stops the scheduler taking new jobs and makes [`is_ready`](Self::is_ready)
+    /// false, while the jobs it already has keep running. Executors and
+    /// clients are served as before.
+    pub fn start_draining(&self) {
+        self.draining.store(true, Ordering::SeqCst);
+    }
+
+    /// True once [`start_draining`](Self::start_draining) was called.
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::SeqCst)
     }
 
     /// Initializes the scheduler and starts background tasks.
     pub async fn init(&mut self) -> Result<()> {
+        // The event-log writer only warns when it cannot write, so fail here
+        // instead of running without the logs that were asked for.
+        #[cfg(feature = "rest-api")]
+        if let Some(dir) = &self.config.event_log_dir {
+            ballista_history::writer::check_log_dir(std::path::Path::new(dir))
+                .await
+                .map_err(|e| {
+                    BallistaError::Configuration(format!(
+                        "cannot write event logs to event_log_dir {dir}: {e}"
+                    ))
+                })?;
+        }
         self.state.init().await?;
         self.query_stage_event_loop.start()?;
         self.expire_dead_executors()?;
@@ -289,6 +355,52 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerServer<T
         self.state.task_manager.running_job_number()
     }
 
+    /// Returns the number of jobs that are being submitted, queued or running.
+    ///
+    /// A job is admitted, then pending, then running, and the stages are read in
+    /// that order. The step from pending to running isn't atomic: a job leaves
+    /// `queued_jobs` before it enters the active job cache, so for a moment the
+    /// pending and running counts miss it. Only its [`Admission`], which lasts
+    /// until planning has registered it as running, covers that gap and the one
+    /// between admission and the pending count.
+    pub fn active_job_number(&self) -> usize {
+        self.state.admissions.load(Ordering::SeqCst)
+            + self.pending_job_number()
+            + self.running_job_number()
+    }
+
+    /// Removes `session_id` and its `DataFrame::cache()` data. Without the
+    /// event loop the scheduler is stopping and the caches cannot be dropped:
+    /// the session is removed anyway, and the error returned.
+    pub(crate) async fn remove_session_and_caches(&self, session_id: &str) -> Result<()> {
+        match self.query_stage_event_loop.get_sender() {
+            Ok(sender) => self.state.remove_session(session_id, &sender).await,
+            Err(e) => {
+                self.state
+                    .session_manager
+                    .remove_session(session_id)
+                    .await?;
+                Err(e)
+            }
+        }
+    }
+
+    /// Admits a job submission, or refuses it if the scheduler is shutting
+    /// down. [`submit_plan`](Self::submit_plan) puts the [`Admission`] in the
+    /// [`JobQueued`](QueryStageSchedulerEvent::JobQueued) event for the job, and
+    /// it ends when the job is running or has failed to plan.
+    ///
+    /// The count goes up before the flag is checked, and
+    /// [`start_draining`](Self::start_draining) sets the flag before anyone
+    /// reads the count, so a submission is either refused or counted.
+    pub(crate) fn admit(&self) -> Result<Admission> {
+        let admission = Admission::new(&self.state.admissions);
+        if self.is_draining() {
+            return Err(shutting_down());
+        }
+        Ok(admission)
+    }
+
     /// Returns a stream of job state events from the configured state backend.
     pub async fn job_state_events(&self) -> Result<JobStateEventStream> {
         self.state.task_manager.job_state_events().await
@@ -300,12 +412,13 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerServer<T
     }
 
     /// True when at least `min_ready_executors` executors currently have
-    /// live heartbeats. Embedders can call this from their own health/readiness
-    /// handler and AND it with whatever app-specific state they track. The
-    /// built-in `/readyz` endpoint (see `api::health`) reports the same value.
+    /// live heartbeats and the scheduler isn't [draining](Self::start_draining).
+    /// Embedders can call this from their own health/readiness handler and AND
+    /// it with whatever app-specific state they track. The built-in `/readyz`
+    /// endpoint (see `api::health`) reports the same value.
     pub fn is_ready(&self) -> bool {
         let alive = self.state.executor_manager.get_alive_executors().len();
-        alive >= self.state.config.min_ready_executors
+        !self.is_draining() && alive >= self.state.config.min_ready_executors
     }
     /// Subscribes to job state change notifications.
     ///
@@ -374,6 +487,9 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerServer<T
     }
 
     /// Shared entry point for logical and physical submissions.
+    ///
+    /// A plan holding `DataFrame::cache()` nodes returns the read job's id at
+    /// once; its caches are built as jobs of their own.
     pub async fn submit_plan(
         &self,
         job_name: &str,
@@ -381,8 +497,34 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerServer<T
         plan: &SubmitPlan,
         subscriber: Option<JobStatusSubscriber>,
     ) -> Result<JobId> {
+        log::debug!("Received submit request for job {job_name}");
+        let admission = self.admit()?;
+
+        // Caches run inline if disabled, and are never built for EXPLAIN.
+        let rewritten = match plan {
+            SubmitPlan::Logical(logical) if contains_cache(logical) => {
+                if self.state.config.disable_dataframe_cache {
+                    Some(SubmitPlan::Logical(strip_caches(logical)?))
+                } else if matches!(logical, LogicalPlan::Explain(_)) {
+                    Some(SubmitPlan::Logical(
+                        self.state.explain_cache_plan(logical).await?,
+                    ))
+                } else {
+                    let sender = self.query_stage_event_loop.get_sender()?;
+                    return self
+                        .state
+                        .submit_cache_plan(
+                            &sender, job_name, ctx, logical, subscriber, admission,
+                        )
+                        .await;
+                }
+            }
+            _ => None,
+        };
+        let plan = rewritten.as_ref().unwrap_or(plan);
+
         let job_id: JobId = self.generator.next_id().await.into();
-        self.submit_plan_with_id(&job_id, job_name, ctx, plan, subscriber)
+        self.submit_admitted(&job_id, job_name, ctx, plan, subscriber, admission)
             .await
     }
 
@@ -407,6 +549,9 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerServer<T
     }
 
     /// Submits a plan using a caller-provided `job_id`.
+    ///
+    /// `DataFrame::cache()` nodes run inline: building a cache needs jobs with
+    /// ids of their own, which a caller that names its job does not expect.
     pub async fn submit_plan_with_id(
         &self,
         job_id: &JobId,
@@ -416,6 +561,29 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerServer<T
         subscriber: Option<JobStatusSubscriber>,
     ) -> Result<JobId> {
         log::debug!("Received submit request for job {job_name} ({job_id})");
+        let admission = self.admit()?;
+        let stripped = match plan {
+            SubmitPlan::Logical(logical) if contains_cache(logical) => {
+                Some(SubmitPlan::Logical(strip_caches(logical)?))
+            }
+            _ => None,
+        };
+        let plan = stripped.as_ref().unwrap_or(plan);
+        self.submit_admitted(job_id, job_name, ctx, plan, subscriber, admission)
+            .await
+    }
+
+    /// Queues an admitted job. The admission ends when the job is running or
+    /// has failed to plan.
+    async fn submit_admitted(
+        &self,
+        job_id: &JobId,
+        job_name: &str,
+        ctx: Arc<SessionContext>,
+        plan: &SubmitPlan,
+        subscriber: Option<JobStatusSubscriber>,
+        admission: Admission,
+    ) -> Result<JobId> {
         self.query_stage_event_loop
             .get_sender()?
             .post_event(QueryStageSchedulerEvent::JobQueued {
@@ -425,6 +593,7 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerServer<T
                 plan: Box::new(plan.clone()),
                 queued_at: timestamp_millis(),
                 subscriber,
+                admission,
             })
             .await?;
 
@@ -434,8 +603,9 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerServer<T
     /// Resumes driving a job whose execution graph was persisted to shared
     /// state by a scheduler that is no longer available. Acquires ownership
     /// and re-enters the scheduling loop. Returns `false` if the job could not
-    /// be acquired.
+    /// be acquired, and an error if this scheduler is shutting down.
     pub async fn recover_job(&self, job_id: &JobId) -> Result<bool> {
+        let _admission = self.admit()?;
         if !self.state.task_manager.recover_job(job_id).await? {
             return Ok(false);
         }
@@ -473,9 +643,10 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerServer<T
         .await
     }
 
-    /// Submit an already-built physical plan for distributed execution. The physical
-    /// plan is planned with the static distributed planner; adaptive query planning
-    /// (AQE) is not available for this path.
+    /// Submit an already-built physical plan for distributed execution. The plan
+    /// goes through adaptive query planning (AQE) when
+    /// `ballista.planner.adaptive.enabled` is set, and through the static
+    /// distributed planner otherwise, like a logical submission.
     pub async fn submit_physical_plan(
         &self,
         job_name: &str,
@@ -522,10 +693,11 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerServer<T
 
     /// Spawn an async task which periodically check the active executors' status and
     /// expire the dead executors
-    fn expire_dead_executors(&self) -> Result<()> {
+    fn expire_dead_executors(&self) -> Result<tokio::task::JoinHandle<()>> {
         let state = self.state.clone();
         let event_sender = self.query_stage_event_loop.get_sender()?;
-        tokio::task::spawn(async move {
+        let mut shutdown = self.subscribe_for_shutdown();
+        let handle = tokio::task::spawn(async move {
             loop {
                 let expired_executors = state.executor_manager.get_expired_executors();
                 debug!("expire_dead_executors: {expired_executors:?}");
@@ -574,13 +746,18 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerServer<T
                             .await;
                     }
                 }
-                tokio::time::sleep(Duration::from_secs(
-                    state.config.expire_dead_executor_interval_seconds,
-                ))
-                .await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(
+                        state.config.expire_dead_executor_interval_seconds,
+                    )) => {}
+                    _ = shutdown.recv() => {
+                        debug!("expire_dead_executors stopping on shutdown");
+                        return;
+                    }
+                }
             }
         });
-        Ok(())
+        Ok(handle)
     }
 
     /// Periodic reconciliation safety-net for pull-based (PullStaged) scheduling.
@@ -789,13 +966,10 @@ mod test {
 
     use ballista_core::JobId;
     use ballista_core::extension::SessionConfigExt;
-    use ballista_core::serde::protobuf::job_status::Status;
-    use datafusion::arrow::datatypes::{DataType, Field, Schema};
-    use datafusion::functions_aggregate::sum::sum;
-    use datafusion::logical_expr::{LogicalPlan, col};
 
+    use datafusion::logical_expr::LogicalPlan;
     use datafusion::prelude::SessionConfig;
-    use datafusion::test_util::scan_empty_with_partitions;
+
     use datafusion_proto::protobuf::LogicalPlanNode;
     use datafusion_proto::protobuf::PhysicalPlanNode;
     use futures::StreamExt;
@@ -805,12 +979,7 @@ mod test {
     use ballista_core::config::TaskSchedulingPolicy;
     use ballista_core::error::Result;
 
-    use ballista_core::serde::BallistaCodec;
-    use ballista_core::serde::protobuf::{
-        ExecutionError, FailedTask, JobStatus, MultiTaskDefinition,
-        ShuffleWritePartition, SuccessfulJob, SuccessfulTask, TaskId, TaskStatus,
-        failed_task, job_status, task_status,
-    };
+    use ballista_core::serde::protobuf::{JobStatus, job_status};
     use ballista_core::serde::scheduler::{
         ExecutorData, ExecutorMetadata, ExecutorOperatingSystemSpecification,
         ExecutorSpecification,
@@ -819,9 +988,12 @@ mod test {
     use crate::scheduler_server::{SchedulerServer, timestamp_millis};
 
     use crate::test_utils::{
-        ExplodingTableProvider, RejectingTaskLauncher, SchedulerTest, TaskRunnerFn,
-        TestMetricsCollector, assert_completed_event, assert_failed_event,
-        assert_no_submitted_event, assert_submitted_event, test_cluster_context,
+        ExplodingTableProvider, MetricEventKind, RejectingTaskLauncher, SchedulerTest,
+        TaskRunner, TestMetricsCollector, aggregation_logical_plan, assert_event,
+        assert_job_failed, assert_job_successful, assert_no_event, assert_subscriber_saw,
+        execution_failure, failing_task_runner, mock_completed_task,
+        static_session_config, test_cluster_context, test_scheduler_server,
+        test_scheduler_server_uninit,
     };
 
     #[tokio::test]
@@ -849,13 +1021,38 @@ mod test {
         Ok(())
     }
 
+    /// `trigger_shutdown` must both resolve outstanding `subscribe_for_shutdown`
+    /// handles and stop the dead-executor reaper loop it starts as part of
+    /// `init`, rather than leaving it looping until process exit.
     #[tokio::test]
-    async fn test_pull_scheduling() -> Result<()> {
-        let plan = test_plan();
-        // this test will fail when AQE scheduling is used.
-        // as AQE will fold plan due to empty scan
-        let total_vcores = 4;
+    async fn trigger_shutdown_stops_the_dead_executor_reaper() -> Result<()> {
+        let scheduler = test_scheduler(TaskSchedulingPolicy::PushStaged).await?;
 
+        let mut shutdown = scheduler.subscribe_for_shutdown();
+        assert!(!shutdown.is_shutdown());
+
+        // A second reaper, independent of the one `init` already started, so
+        // this test can observe its task actually finishing.
+        let reaper = scheduler.expire_dead_executors()?;
+
+        scheduler.trigger_shutdown();
+
+        tokio::time::timeout(Duration::from_secs(5), shutdown.recv())
+            .await
+            .expect("the subscription should resolve promptly after trigger_shutdown");
+
+        tokio::time::timeout(Duration::from_secs(5), reaper)
+            .await
+            .expect("expire_dead_executors should stop once shutdown is triggered")
+            .expect("reaper task should not panic");
+
+        Ok(())
+    }
+
+    /// A pull-staged scheduler with the executors of `test_executors` registered.
+    async fn pull_scheduler(
+        total_vcores: usize,
+    ) -> Result<SchedulerServer<LogicalPlanNode, PhysicalPlanNode>> {
         let scheduler = test_scheduler(TaskSchedulingPolicy::PullStaged).await?;
 
         let executors = test_executors(total_vcores);
@@ -866,16 +1063,23 @@ mod test {
                 .register_executor(executor_metadata, executor_data)
                 .await?;
         }
+        Ok(scheduler)
+    }
 
-        let config = SessionConfig::new_with_ballista()
-            .with_target_partitions(total_vcores)
-            // Asserts the static planner's stage/partition layout.
-            .with_ballista_adaptive_query_planner(false);
+    // A logical plan runs to completion. This test will fail when AQE
+    // scheduling is used, as AQE will fold the plan due to the empty scan.
+    #[tokio::test]
+    async fn test_pull_scheduling() -> Result<()> {
+        let plan = aggregation_logical_plan(2);
+        let total_vcores = 4;
+        let case = "test_pull_scheduling";
+
+        let scheduler = pull_scheduler(total_vcores).await?;
 
         let ctx = scheduler
             .state
             .session_manager
-            .create_or_update_session("session_id", &config)
+            .create_or_update_session("session_id", &static_session_config(total_vcores))
             .await?;
 
         let job_id: JobId = "job".into();
@@ -904,49 +1108,14 @@ mod test {
                 let mut graph = graph.write().await;
                 graph.pop_next_task("executor-1")?
             };
-            if let Some(task) = task {
-                let mut partitions: Vec<ShuffleWritePartition> = vec![];
-
-                let num_partitions = task.get_output_partition_number();
-
-                for partition_id in 0..num_partitions {
-                    partitions.push(ShuffleWritePartition {
-                        partition_id: partition_id as u64,
-                        path: "some/path".to_string(),
-                        num_batches: 1,
-                        num_rows: 1,
-                        num_bytes: 1,
-                        file_id: None,
-                        is_sort_shuffle: false,
-                    })
-                }
-
-                // Complete the task
-                let task_status = TaskStatus {
-                    task_id: task.key.task_id as u32,
-                    job_id: task.key.job_id.clone().into(),
-                    stage_id: task.key.stage_id as u32,
-                    stage_attempt_num: task.stage_attempt_num as u32,
-                    launch_time: 0,
-                    start_exec_time: 0,
-                    end_exec_time: 0,
-                    metrics: vec![],
-                    status: Some(task_status::Status::Successful(SuccessfulTask {
-                        executor_id: "executor-1".to_owned(),
-                        partitions,
-                        runtime_stats: vec![],
-                        task_column_stats: vec![],
-                        window_state: vec![],
-                    })),
-                };
-
-                scheduler
-                    .state
-                    .update_task_statuses("executor-1", vec![task_status])
-                    .await?;
-            } else {
+            let Some(task) = task else {
                 break;
-            }
+            };
+            let task_status = mock_completed_task(task, "executor-1");
+            scheduler
+                .state
+                .update_task_statuses("executor-1", vec![task_status])
+                .await?;
         }
 
         let final_graph = scheduler
@@ -956,106 +1125,204 @@ mod test {
             .expect("Fail to find graph in the cache");
 
         let final_graph = final_graph.read().await;
-        assert!(final_graph.is_successful());
-        assert_eq!(final_graph.output_locations().len(), 4);
+        assert!(final_graph.is_successful(), "{case}: job is not successful");
+        assert_eq!(final_graph.output_locations().len(), 4, "{case}");
 
         for output_location in final_graph.output_locations() {
-            assert_eq!(output_location.path, "some/path".to_owned());
-            assert_eq!(output_location.executor_meta.host, "localhost1".to_owned())
+            assert!(
+                output_location.path.starts_with(&format!("/{job_id}/")),
+                "{case}: unexpected path {}",
+                output_location.path
+            );
+            assert_eq!(
+                output_location.executor_meta.host,
+                "localhost1".to_owned(),
+                "{case}"
+            )
         }
 
+        Ok(())
+    }
+
+    /// Plans `logical_plan` into a physical plan with a session built from
+    /// `config`, and submits it as job `job_id`.
+    async fn submit_physical_plan(
+        scheduler: &SchedulerServer<LogicalPlanNode, PhysicalPlanNode>,
+        job_id: &JobId,
+        session_id: &str,
+        config: &SessionConfig,
+        logical_plan: &LogicalPlan,
+    ) -> Result<()> {
+        let ctx = scheduler
+            .state
+            .session_manager
+            .create_or_update_session(session_id, config)
+            .await?;
+
+        let physical_plan = ctx.state().create_physical_plan(logical_plan).await?;
+
+        scheduler
+            .state
+            .task_manager
+            .queue_job(job_id, "", timestamp_millis())?;
+
+        scheduler
+            .state
+            .task_manager
+            .submit_physical_plan(job_id, "", ctx, physical_plan, 0, None)
+            .await
+            .expect("submitting physical plan");
         Ok(())
     }
 
     // Verify a job can be submitted as an already-built physical plan.
     #[tokio::test]
     async fn test_submit_physical_plan() -> Result<()> {
-        let logical_plan = test_plan();
+        let logical_plan = aggregation_logical_plan(2);
         let total_vcores = 4;
+        let case = "test_submit_physical_plan";
 
-        let scheduler = test_scheduler(TaskSchedulingPolicy::PullStaged).await?;
-
-        let executors = test_executors(total_vcores);
-        for (executor_metadata, executor_data) in executors {
-            scheduler
-                .state
-                .executor_manager
-                .register_executor(executor_metadata, executor_data)
-                .await?;
-        }
-
-        let config = SessionConfig::new_with_ballista()
-            .with_target_partitions(total_vcores)
-            // Asserts the static planner's stage/partition layout.
-            .with_ballista_adaptive_query_planner(false);
-
-        let ctx = scheduler
-            .state
-            .session_manager
-            .create_or_update_session("session_id", &config)
-            .await?;
-
-        // Plan the logical plan into a physical plan and submit it directly.
-        let physical_plan = ctx.state().create_physical_plan(&logical_plan).await?;
+        let scheduler = pull_scheduler(total_vcores).await?;
 
         let job_id: JobId = "physical_job".into();
-
-        scheduler
-            .state
-            .task_manager
-            .queue_job(&job_id, "", timestamp_millis())?;
-
-        scheduler
-            .state
-            .task_manager
-            .submit_physical_plan(&job_id, "", ctx, physical_plan, 0, None)
-            .await
-            .expect("submitting physical plan");
+        submit_physical_plan(
+            &scheduler,
+            &job_id,
+            "session_id",
+            &static_session_config(total_vcores),
+            &logical_plan,
+        )
+        .await?;
 
         assert!(
             scheduler
                 .state
                 .task_manager
                 .get_active_execution_graph(&job_id)
-                .is_some()
+                .is_some(),
+            "{case}: no active graph"
         );
 
         Ok(())
     }
 
+    // With AQE on (the default), a physical-plan submission is planned
+    // adaptively, just like a logical one.
     #[tokio::test]
-    async fn test_push_scheduling() -> Result<()> {
-        let plan = test_plan();
-        // this test will fail when AQE scheduling is used.
-        // as AQE will fold plan due to empty scan
-        let metrics_collector = Arc::new(TestMetricsCollector::default());
+    async fn test_submit_physical_plan_uses_adaptive_planner() -> Result<()> {
+        use crate::state::aqe::execution_plan::AdaptiveDatafusionExec;
 
-        let mut test = SchedulerTest::new(
+        let logical_plan = aggregation_logical_plan(2);
+        let total_vcores = 4;
+        let case = "test_submit_physical_plan_uses_adaptive_planner";
+
+        let scheduler = pull_scheduler(total_vcores).await?;
+
+        let job_id: JobId = "adaptive_physical_job".into();
+        submit_physical_plan(
+            &scheduler,
+            &job_id,
+            "session_id",
+            &SessionConfig::new_with_ballista()
+                .with_target_partitions(total_vcores)
+                .with_ballista_adaptive_query_planner(true),
+            &logical_plan,
+        )
+        .await?;
+
+        let graph = scheduler
+            .state
+            .task_manager
+            .get_active_execution_graph(&job_id)
+            .expect("graph in the cache");
+        let graph = graph.read().await;
+
+        // The adaptive planner wraps the whole plan in its own root node; the
+        // static planner leaves DataFusion's root in place.
+        assert!(
+            graph.physical_plan().is::<AdaptiveDatafusionExec>(),
+            "{case}: expected an adaptive plan, got:\n{}",
+            datafusion::physical_plan::displayable(graph.physical_plan().as_ref())
+                .indent(false)
+        );
+
+        Ok(())
+    }
+
+    /// A push-staged scheduler with four executors of one vcore each, whose
+    /// tasks run on `runner`.
+    async fn push_scheduler(
+        runner: Option<Arc<dyn TaskRunner>>,
+    ) -> Result<(SchedulerTest, Arc<TestMetricsCollector>)> {
+        let metrics_collector = Arc::new(TestMetricsCollector::default());
+        let test = SchedulerTest::new(
             SchedulerConfig::default()
                 .with_scheduler_policy(TaskSchedulingPolicy::PushStaged),
             metrics_collector.clone(),
             4,
             1,
-            None,
+            runner,
         )
         .await?;
+        Ok((test, metrics_collector))
+    }
+
+    /// A push-staged scheduler whose executors fail every task.
+    async fn failing_push_scheduler() -> Result<(SchedulerTest, Arc<TestMetricsCollector>)>
+    {
+        push_scheduler(Some(failing_task_runner(|_| execution_failure("ERROR")))).await
+    }
+
+    /// Asserts that a run of `push_scheduler` completed with an output
+    /// partition per executor, and that its submission and completion were
+    /// recorded.
+    fn assert_completed_run(
+        case: &str,
+        status: &JobStatus,
+        job_id: &JobId,
+        metrics: &TestMetricsCollector,
+    ) {
+        assert_eq!(
+            assert_job_successful(case, status).partition_location.len(),
+            4,
+            "{case}"
+        );
+        assert_event(case, job_id, metrics, MetricEventKind::Submitted);
+        assert_event(case, job_id, metrics, MetricEventKind::Completed);
+    }
+
+    /// Asserts that a run failed and that its failure was recorded. A job that
+    /// failed while being planned was never submitted.
+    fn assert_failed_run(
+        case: &str,
+        status: &JobStatus,
+        job_id: &JobId,
+        metrics: &TestMetricsCollector,
+        submitted: bool,
+    ) {
+        assert_job_failed(case, status);
+        if submitted {
+            assert_event(case, job_id, metrics, MetricEventKind::Submitted);
+        } else {
+            assert_no_event(case, job_id, metrics, MetricEventKind::Submitted);
+        }
+        assert_event(case, job_id, metrics, MetricEventKind::Failed);
+    }
+
+    // This test will fail when AQE scheduling is used, as AQE will fold the
+    // plan due to the empty scan.
+    #[tokio::test]
+    async fn test_push_scheduling() -> Result<()> {
+        let plan = aggregation_logical_plan(2);
+        let (mut test, metrics_collector) = push_scheduler(None).await?;
 
         let (status, job_id) = test.run("", &plan).await.expect("running plan");
-
-        match status.status {
-            Some(job_status::Status::Successful(SuccessfulJob {
-                partition_location,
-                ..
-            })) => {
-                assert_eq!(partition_location.len(), 4);
-            }
-            other => {
-                panic!("Expected success status but found {other:?}");
-            }
-        }
-
-        assert_submitted_event(&job_id, &metrics_collector);
-        assert_completed_event(&job_id, &metrics_collector);
+        assert_completed_run(
+            "test_push_scheduling",
+            &status,
+            &job_id,
+            &metrics_collector,
+        );
 
         Ok(())
     }
@@ -1063,57 +1330,17 @@ mod test {
     // checks if job subscriber is getting same events
     #[tokio::test]
     async fn test_push_scheduling_with_subscriber() -> Result<()> {
-        let plan = test_plan();
-        // this test will fail when AQE scheduling is used.
-        // as AQE will fold plan due to empty scan
-        let metrics_collector = Arc::new(TestMetricsCollector::default());
-
-        let mut test = SchedulerTest::new(
-            SchedulerConfig::default()
-                .with_scheduler_policy(TaskSchedulingPolicy::PushStaged),
-            metrics_collector.clone(),
-            4,
-            1,
-            None,
-        )
-        .await?;
+        let plan = aggregation_logical_plan(2);
+        let case = "test_push_scheduling_with_subscriber";
+        let (mut test, metrics_collector) = push_scheduler(None).await?;
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
 
         let (status, job_id) = test
             .run_with_subscriber("", &plan, Some(tx))
             .await
             .expect("running plan");
-
-        match status.status {
-            Some(job_status::Status::Successful(SuccessfulJob {
-                partition_location,
-                ..
-            })) => {
-                assert_eq!(partition_location.len(), 4);
-            }
-            other => {
-                panic!("Expected success status but found {other:?}");
-            }
-        }
-
-        assert_submitted_event(&job_id, &metrics_collector);
-        assert_completed_event(&job_id, &metrics_collector);
-
-        let mut buffer = vec![];
-        rx.recv_many(&mut buffer, 16).await;
-        assert!(!buffer.is_empty());
-
-        let successful_job = buffer
-            .iter()
-            .find(|s| matches!(s.status, Some(Status::Successful(_))));
-
-        assert!(successful_job.is_some());
-
-        let failed_job = buffer
-            .iter()
-            .find(|s| matches!(s.status, Some(Status::Failed(_))));
-
-        assert!(failed_job.is_none());
+        assert_completed_run(case, &status, &job_id, &metrics_collector);
+        assert_subscriber_saw(case, &mut rx, true).await;
 
         Ok(())
     }
@@ -1121,68 +1348,17 @@ mod test {
     // Simulate a task failure and ensure the job status is updated correctly
     #[tokio::test]
     async fn test_job_failure() -> Result<()> {
-        let plan = test_plan();
-
-        let runner = Arc::new(TaskRunnerFn::new(
-            |_executor_id: String, task: MultiTaskDefinition| {
-                let mut statuses = vec![];
-
-                for TaskId { task_id, .. } in task.task_ids {
-                    let timestamp = timestamp_millis();
-                    statuses.push(TaskStatus {
-                        task_id,
-                        job_id: task.job_id.clone(),
-                        stage_id: task.stage_id,
-                        stage_attempt_num: task.stage_attempt_num,
-                        launch_time: timestamp,
-                        start_exec_time: timestamp,
-                        end_exec_time: timestamp,
-                        metrics: vec![],
-                        status: Some(task_status::Status::Failed(FailedTask {
-                            error: "ERROR".to_string(),
-                            retryable: false,
-                            count_to_failures: false,
-                            failed_reason: Some(
-                                failed_task::FailedReason::ExecutionError(
-                                    ExecutionError {},
-                                ),
-                            ),
-                        })),
-                    });
-                }
-
-                statuses
-            },
-        ));
-
-        let metrics_collector = Arc::new(TestMetricsCollector::default());
-
-        let mut test = SchedulerTest::new(
-            SchedulerConfig::default()
-                .with_scheduler_policy(TaskSchedulingPolicy::PushStaged),
-            metrics_collector.clone(),
-            4,
-            1,
-            Some(runner),
-        )
-        .await?;
+        let plan = aggregation_logical_plan(2);
+        let (mut test, metrics_collector) = failing_push_scheduler().await?;
 
         let (status, job_id) = test.run("", &plan).await.expect("running plan");
-
-        assert!(
-            matches!(
-                status,
-                JobStatus {
-                    status: Some(job_status::Status::Failed(_)),
-                    ..
-                }
-            ),
-            "{}",
-            "Expected job status to be failed but it was {status:?}"
+        assert_failed_run(
+            "test_job_failure",
+            &status,
+            &job_id,
+            &metrics_collector,
+            true,
         );
-
-        assert_submitted_event(&job_id, &metrics_collector);
-        assert_failed_event(&job_id, &metrics_collector);
 
         Ok(())
     }
@@ -1191,89 +1367,125 @@ mod test {
     // it also checks if job subscriber is getting same events
     #[tokio::test]
     async fn test_job_failure_subscriber() -> Result<()> {
-        let plan = test_plan();
-
-        let runner = Arc::new(TaskRunnerFn::new(
-            |_executor_id: String, task: MultiTaskDefinition| {
-                let mut statuses = vec![];
-
-                for TaskId { task_id, .. } in task.task_ids {
-                    let timestamp = timestamp_millis();
-                    statuses.push(TaskStatus {
-                        task_id,
-                        job_id: task.job_id.clone(),
-                        stage_id: task.stage_id,
-                        stage_attempt_num: task.stage_attempt_num,
-                        launch_time: timestamp,
-                        start_exec_time: timestamp,
-                        end_exec_time: timestamp,
-                        metrics: vec![],
-                        status: Some(task_status::Status::Failed(FailedTask {
-                            error: "ERROR".to_string(),
-                            retryable: false,
-                            count_to_failures: false,
-                            failed_reason: Some(
-                                failed_task::FailedReason::ExecutionError(
-                                    ExecutionError {},
-                                ),
-                            ),
-                        })),
-                    });
-                }
-
-                statuses
-            },
-        ));
-
-        let metrics_collector = Arc::new(TestMetricsCollector::default());
-
-        let mut test = SchedulerTest::new(
-            SchedulerConfig::default()
-                .with_scheduler_policy(TaskSchedulingPolicy::PushStaged),
-            metrics_collector.clone(),
-            4,
-            1,
-            Some(runner),
-        )
-        .await?;
+        let plan = aggregation_logical_plan(2);
+        let case = "test_job_failure_subscriber";
+        let (mut test, metrics_collector) = failing_push_scheduler().await?;
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+
         let (status, job_id) = test
             .run_with_subscriber("", &plan, Some(tx))
             .await
             .expect("running plan");
+        assert_failed_run(case, &status, &job_id, &metrics_collector, true);
+        assert_subscriber_saw(case, &mut rx, false).await;
 
-        assert!(
-            matches!(
-                status,
-                JobStatus {
-                    status: Some(job_status::Status::Failed(_)),
-                    ..
-                }
-            ),
-            "{}",
-            "Expected job status to be failed but it was {status:?}"
+        Ok(())
+    }
+
+    #[cfg(feature = "rest-api")]
+    #[tokio::test]
+    async fn init_fails_when_event_log_dir_is_not_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        let event_log_dir = file.join("logs").to_string_lossy().into_owned();
+
+        let mut scheduler = test_scheduler_server_uninit(
+            test_cluster_context(),
+            SchedulerConfig {
+                event_log_dir: Some(event_log_dir.clone()),
+                ..Default::default()
+            },
         );
 
-        assert_submitted_event(&job_id, &metrics_collector);
-        assert_failed_event(&job_id, &metrics_collector);
+        let error = scheduler.init().await.unwrap_err().to_string();
+        assert!(error.contains(&event_log_dir), "unexpected error: {error}");
+    }
 
-        let mut buffer = vec![];
-        rx.recv_many(&mut buffer, 16).await;
+    #[tokio::test]
+    async fn a_draining_scheduler_refuses_new_jobs_and_is_not_ready() -> Result<()> {
+        let scheduler = scheduler_that_is_ready_without_executors().await?;
+        assert!(scheduler.is_ready());
+        assert_eq!(scheduler.active_job_number(), 0);
 
-        assert!(!buffer.is_empty());
+        scheduler.start_draining();
 
-        let failed_job = buffer
-            .iter()
-            .find(|s| matches!(s.status, Some(Status::Failed(_))));
+        assert!(scheduler.is_draining());
+        assert!(!scheduler.is_ready());
+        let error = scheduler
+            .submit_job(
+                "",
+                Arc::new(datafusion::prelude::SessionContext::new()),
+                &aggregation_logical_plan(2),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, ballista_core::error::BallistaError::GrpcError(status)
+                if status.code() == tonic::Code::Unavailable),
+            "{error}"
+        );
+        assert!(error.to_string().contains("shutting down"), "{error}");
+        Ok(())
+    }
 
-        assert!(failed_job.is_some());
+    async fn scheduler_that_is_ready_without_executors()
+    -> Result<SchedulerServer<LogicalPlanNode, PhysicalPlanNode>> {
+        test_scheduler_server(
+            test_cluster_context(),
+            SchedulerConfig {
+                min_ready_executors: 0,
+                ..Default::default()
+            },
+        )
+        .await
+    }
 
-        let successful_job = buffer
-            .iter()
-            .find(|s| matches!(s.status, Some(Status::Successful(_))));
+    /// A submission is paused after it was admitted and before its job is
+    /// registered, so no job is visible yet. Draining starts meanwhile. The
+    /// scheduler must not count itself idle until the submission is done.
+    #[tokio::test(start_paused = true)]
+    async fn an_admitted_submission_keeps_the_scheduler_busy() -> Result<()> {
+        let scheduler = scheduler_that_is_ready_without_executors().await?;
 
-        assert!(successful_job.is_none());
+        let admission = scheduler.admit()?;
+        assert_eq!(scheduler.pending_job_number(), 0);
+        assert_eq!(scheduler.running_job_number(), 0);
 
+        scheduler.start_draining();
+        assert_eq!(scheduler.active_job_number(), 1);
+
+        let idle =
+            ballista_core::utils::wait_until_idle(|| scheduler.active_job_number());
+        tokio::pin!(idle);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut idle)
+                .await
+                .is_err(),
+            "must keep waiting while the submission is in progress"
+        );
+
+        // Clones share the admission, as when the event is cloned.
+        let clone = admission.clone();
+        drop(admission);
+        assert_eq!(scheduler.active_job_number(), 1);
+        drop(clone);
+        tokio::time::timeout(Duration::from_secs(5), idle)
+            .await
+            .expect("must become idle once the submission is done");
+        assert_eq!(scheduler.active_job_number(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_submission_after_draining_started_is_refused_and_not_counted() -> Result<()>
+    {
+        let scheduler = scheduler_that_is_ready_without_executors().await?;
+        scheduler.start_draining();
+
+        assert!(scheduler.admit().is_err());
+        assert_eq!(scheduler.active_job_number(), 0);
         Ok(())
     }
 
@@ -1281,20 +1493,11 @@ mod test {
     // Here we simulate a planning failure using ExplodingTableProvider to test this.
     #[tokio::test]
     async fn test_planning_failure() -> Result<()> {
-        let metrics_collector = Arc::new(TestMetricsCollector::default());
-        let mut test = SchedulerTest::new(
-            SchedulerConfig::default()
-                .with_scheduler_policy(TaskSchedulingPolicy::PushStaged),
-            metrics_collector.clone(),
-            4,
-            1,
-            None,
-        )
-        .await?;
+        let (mut test, metrics_collector) = push_scheduler(None).await?;
 
         let ctx = test.ctx().await?;
 
-        ctx.register_table("explode", Arc::new(ExplodingTableProvider))?;
+        ctx.register_table("explode", Arc::new(ExplodingTableProvider::Error))?;
 
         let plan = ctx
             .sql("SELECT * FROM explode")
@@ -1303,21 +1506,13 @@ mod test {
 
         // This should fail when we try and create the physical plan
         let (status, job_id) = test.run("", &plan).await?;
-
-        assert!(
-            matches!(
-                status,
-                JobStatus {
-                    status: Some(job_status::Status::Failed(_)),
-                    ..
-                }
-            ),
-            "{}",
-            "Expected job status to be failed but it was {status:?}"
+        assert_failed_run(
+            "test_planning_failure",
+            &status,
+            &job_id,
+            &metrics_collector,
+            false,
         );
-
-        assert_no_submitted_event(&job_id, &metrics_collector);
-        assert_failed_event(&job_id, &metrics_collector);
 
         Ok(())
     }
@@ -1327,20 +1522,12 @@ mod test {
     // it also checks if job subscriber is getting same events
     #[tokio::test]
     async fn test_planning_failure_with_subscriber() -> Result<()> {
-        let metrics_collector = Arc::new(TestMetricsCollector::default());
-        let mut test = SchedulerTest::new(
-            SchedulerConfig::default()
-                .with_scheduler_policy(TaskSchedulingPolicy::PushStaged),
-            metrics_collector.clone(),
-            4,
-            1,
-            None,
-        )
-        .await?;
+        let case = "test_planning_failure_with_subscriber";
+        let (mut test, metrics_collector) = push_scheduler(None).await?;
 
         let ctx = test.ctx().await?;
 
-        ctx.register_table("explode", Arc::new(ExplodingTableProvider))?;
+        ctx.register_table("explode", Arc::new(ExplodingTableProvider::Error))?;
 
         let plan = ctx
             .sql("SELECT * FROM explode")
@@ -1349,38 +1536,60 @@ mod test {
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
         // This should fail when we try and create the physical plan
         let (status, job_id) = test.run_with_subscriber("", &plan, Some(tx)).await?;
+        assert_failed_run(case, &status, &job_id, &metrics_collector, false);
+        assert_subscriber_saw(case, &mut rx, false).await;
 
+        Ok(())
+    }
+
+    // A panic while planning must fail the job like any other planning error, and
+    // release the job's admission so a draining scheduler can go idle.
+    #[tokio::test]
+    async fn a_panic_while_planning_fails_the_job() -> Result<()> {
+        let case = "a_panic_while_planning_fails_the_job";
+        let (mut test, metrics_collector) = push_scheduler(None).await?;
+
+        let ctx = test.ctx().await?;
+        ctx.register_table("panic", Arc::new(ExplodingTableProvider::Panic))?;
+        let plan = ctx
+            .sql("SELECT * FROM panic")
+            .await?
+            .into_optimized_plan()?;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+
+        // Without the fix the job never leaves the queue, so don't wait forever.
+        let (status, job_id) = tokio::time::timeout(
+            Duration::from_secs(10),
+            test.run_with_subscriber("", &plan, Some(tx)),
+        )
+        .await
+        .expect("a panic while planning must fail the job")?;
+
+        let Some(job_status::Status::Failed(failed)) = &status.status else {
+            panic!("{case}: expected job status to be failed but it was {status:?}");
+        };
+        assert!(
+            failed.error.contains("ExplodingTableProvider just panics!"),
+            "{case}: unexpected error: {}",
+            failed.error
+        );
+        assert_no_event(
+            case,
+            &job_id,
+            &metrics_collector,
+            MetricEventKind::Submitted,
+        );
+        assert_event(case, &job_id, &metrics_collector, MetricEventKind::Failed);
+        assert_eq!(test.active_job_number(), 0, "{case}");
+
+        let subscriber_status = rx.recv().await.expect("subscriber must be notified");
         assert!(
             matches!(
-                status,
-                JobStatus {
-                    status: Some(job_status::Status::Failed(_)),
-                    ..
-                }
+                subscriber_status.status,
+                Some(job_status::Status::Failed(_))
             ),
-            "{}",
-            "Expected job status to be failed but it was {status:?}"
+            "{case}: the subscriber saw {subscriber_status:?}"
         );
-
-        assert_no_submitted_event(&job_id, &metrics_collector);
-        assert_failed_event(&job_id, &metrics_collector);
-
-        let mut buffer = vec![];
-        rx.recv_many(&mut buffer, 16).await;
-        assert!(!buffer.is_empty());
-
-        let failed_job = buffer
-            .iter()
-            .find(|s| matches!(s.status, Some(Status::Failed(_))));
-
-        assert!(failed_job.is_some());
-
-        let successful_job = buffer
-            .iter()
-            .find(|s| matches!(s.status, Some(Status::Successful(_))));
-
-        assert!(successful_job.is_none());
-
         Ok(())
     }
 
@@ -1399,8 +1608,9 @@ mod test {
             Arc::new(RejectingTaskLauncher::default()),
         )
         .await?;
+        test.set_adaptive_planner(true);
 
-        let plan = test_plan();
+        let plan = aggregation_logical_plan(2);
 
         // `run` submits the job and polls until it reaches a terminal state.
         // Hard wall-clock bound so a stuck job fails the test instead of hanging.
@@ -1413,16 +1623,7 @@ mod test {
             "job did not reach a terminal state within 10s — likely not being failed",
         )?;
 
-        assert!(
-            matches!(
-                status,
-                JobStatus {
-                    status: Some(job_status::Status::Failed(_)),
-                    ..
-                }
-            ),
-            "expected job to fail on task rejection, got {status:?}"
-        );
+        assert_job_failed("launch rejection", &status);
 
         Ok(())
     }
@@ -1430,20 +1631,8 @@ mod test {
     async fn test_scheduler(
         scheduling_policy: TaskSchedulingPolicy,
     ) -> Result<SchedulerServer<LogicalPlanNode, PhysicalPlanNode>> {
-        let cluster = test_cluster_context();
-
         let config = SchedulerConfig::default().with_scheduler_policy(scheduling_policy);
-        let mut scheduler: SchedulerServer<LogicalPlanNode, PhysicalPlanNode> =
-            SchedulerServer::new(
-                "localhost:50050".to_owned(),
-                cluster,
-                BallistaCodec::default(),
-                Arc::new(config),
-                Arc::new(TestMetricsCollector::default()),
-            );
-        scheduler.init().await?;
-
-        Ok(scheduler)
+        test_scheduler_server(test_cluster_context(), config).await
     }
 
     fn test_executors(num_partitions: usize) -> Vec<(ExecutorMetadata, ExecutorData)> {
@@ -1482,21 +1671,5 @@ mod test {
                 },
             ),
         ]
-    }
-
-    fn test_plan() -> LogicalPlan {
-        let schema = Schema::new(vec![
-            Field::new("id", DataType::Utf8, false),
-            Field::new("gmv", DataType::UInt64, false),
-        ]);
-
-        // partitions need to be > 1 for the datafusion's optimizer to insert a repartition node
-        // behavior changed with: https://github.com/apache/datafusion/pull/11875
-        scan_empty_with_partitions(None, &schema, Some(vec![0, 1]), 2)
-            .unwrap()
-            .aggregate(vec![col("id")], vec![sum(col("gmv"))])
-            .unwrap()
-            .build()
-            .unwrap()
     }
 }
