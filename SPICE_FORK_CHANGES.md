@@ -119,7 +119,7 @@ Actions policy requires. Upstream uses tags for some, so pin new ones when mergi
 | `poll_loop` readiness oneshot | #2 | present | Not upstreamed; fold into #1893 API | keep; fold when #1893 consolidates | `readiness: Option<OneShotSender<String>>` |
 | TLS + metadata interceptors | #3 | present | **Upstreamed** `apache#1400` (evolved) | upstream's form taken; API-key auth of cluster RPCs is injected through the interceptors | `server_tls_config`, interceptors |
 | Executor disconnect backoff + log suppression | #6 | present | Not upstreamed | keep; P2 upstream candidate | `ExponentialBackoff` in `execution_loop` |
-| Heartbeat / push status modes | #5 | absent | Abandoned (dropped at DF51 rebase) | `abandoned` — poll_work-as-heartbeat superseded it | — |
+| Heartbeat / push status modes | #5 | absent | Abandoned (deliberately reverted 2026-01-05, `e289d921e`) | `abandoned` — Spice runs pull mode, which does not use it | — |
 | `BallistaBuilder` custom object-store | #11 | present | Upstream `remote_with_state` covers most | `spice-only` / minor | `BallistaBuilder` |
 | `poll_now_notify` + `on_work_available` | #12 | present | **Upstreamed** `apache#1893` | upstream's form taken | `poll_now_notify`, `on_work_available` |
 | Pending-tasks lock fix | #13 | present | Spice-only instrumentation fix | `spice-only` | — |
@@ -140,7 +140,7 @@ Actions policy requires. Upstream uses tags for some, so pin new ones when mergi
 | Buffer task statuses across failed polls + reconcile sweep + scan/subquery ports | #57 | present | Scan/subquery upstream (`#1906`); reconciliation is the main open gap in `#2158`; status buffering still unported | reproduce the current-main revival wedge before porting reconciliation; assess buffering separately | `reconcile_running_jobs`, pending status buffer |
 | Persist terminal status before active-cache eviction | #59 | present | **Upstreamed** `apache#2037` | upstream's form taken | `persist_terminal_and_evict` |
 | Lock hygiene (persist outside lock, DashMap-across-await, sample loop) | #60 | present | Persistence portion upstream via `#2037`; DashMap-across-await and disconnected sample-loop spin remain live | keep; next focused reliability candidate after #58 | DashMap guard / `JOB_PERSIST_TIMEOUT` |
-| Stuck-query watchdog | #39 | **lost** | Concept → `#2030` | low urgency restore or redesign | was progress-sampling loop |
+| Stuck-query watchdog | #39 | **lost** (53.0.0 merge, `0b95c9d73`) | logging only; the #57 sweep warns about one stuck shape | low urgency restore or redesign | was progress-sampling loop |
 | Consistent-hash task binding restore | (restore) | present | Upstream removed policy; leans on `#1911` | keep fork-side until benchmarks justify re-proposal | consistent-hash policy |
 
 ### Shuffle storage
@@ -171,7 +171,7 @@ Actions policy requires. Upstream uses tags for some, so pin new ones when mergi
 |---|---|---|---|---|---|
 | INNER broadcast joins | #27 | present (upstream thresholds via merge) | **Fixed differently** `#1900`/`#1904` | `adopt-upstream` | non-zero thresholds in `extension.rs` |
 | TopK single-stage for small `fetch` | #28.1 | present (restored on merge) | No upstream equivalent | keep | `TOPK_FETCH_THRESHOLD` in `planner.rs` |
-| TopK executor dynamic-filter re-link | #28.2 | **lost** | Propose on `#1375` | P2 | — |
+| TopK executor dynamic-filter re-link | #28.2 | absent | Superseded: sessions disable TopK dynamic filters (`apache#1900`), so there is nothing to re-link | `abandoned` | — |
 | Parquet `metadata_size_hint` round-trip workaround | #29 | present (restored on merge) | Root bug still in DF54 proto | keep; file DF fix | `fix_parquet_metadata_size_hint` in `execution_engine.rs` |
 | HashJoin dynamic-filter strip | #33 | present (upstream default) | Upstream globally disables (`enable_dynamic_filter_pushdown=false` on `54.0.0`) | `adopt-upstream` | `enable_dynamic_filter_pushdown` false in `extension.rs` |
 | Null-aware anti-join guards | #58 | present | **Upstreamed** `apache#2188`; `#2193` tracks the default sort-merge path dropping null-aware semantics | upstream's form taken; the `NOT IN` rewrite row below covers `#2193`'s case | `null_aware` guards + tests in `join_selection.rs` |
@@ -194,7 +194,7 @@ Actions policy requires. Upstream uses tags for some, so pin new ones when mergi
 |---|---|---|---|---|---|
 | Collector traits + Prometheus (~62 metrics) | #10 | present | Upstream invested in different surfaces (`#1968`/`#1949`/`#1999`) | keep; P1 upstream candidate | `MetricsCollector`, `override_metrics_collector` |
 | Distributed EXPLAIN ANALYZE + `GetJobMetrics` | #34a | present (adopted on merge) | **Upstreamed** `#1567`/`#1635` (and more) | `adopt-upstream` | `DistributedExplainAnalyzeExec`, `GetJobMetrics` |
-| EXPLAIN FORMAT TREE round-trip | #34b | **lost** | Appetite via `#1627` | restore from history (`07be66a8` / #34) as P2 | FORMAT TREE codec |
+| EXPLAIN FORMAT TREE round-trip | #34b | absent | Tree output works without it: DataFusion 56 carries the format through | `abandoned`; separate small bug: the `logical_plan` EXPLAIN row shows the physical plan | — |
 | Executor system/process metrics (`memory-stats`) | upstream `#1547` | present (adopted on merge) | Present on `54.0.0` | `adopt-upstream` | `ExecutorMetricCollectionPolicy`, `os_info`, expanded `ExecutorMetric` |
 
 ---
@@ -212,7 +212,7 @@ and/or were never carried through the DF54 bump. Independent of upstreaming.
 | #28.1 TopK single-stage | **Restore** | `8bc4d752` / `42f17f88` | **done** |
 | #36 `find_fetch_failed` drill-through | **Verify** still needed; restore if yes | `c14e3e7c` (error conversion hunk) | **done** |
 | #24 lazy `BatchCoalescer` | **Restore** | `ad88031f` | **done** (`LimitedBatchCoalescer`) |
-| #39 stuck-query watchdog | Low urgency; concept → `#2030` | `7e9872a5` | deferred |
+| #39 stuck-query watchdog | Low urgency; logging only | `7e9872a5` | deferred |
 | `#1547` executor metrics | **Adopt upstream** via merge | upstream | **done** (Spice `ExecutorMetricsCollector` retained alongside) |
 | Crate versions `52.0.0` → `54.0.0` | Bump during merge | upstream `#2004` | **done** |
 | Upstream AQE coalesce / `CoalescePlan` | Adopt upstream AQE; add coalesce/broadcast APIs to Spice shuffle reader | upstream | **done** (Spice fetch transport kept) |
