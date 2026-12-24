@@ -30,11 +30,14 @@ use ballista_core::{
     execution_plans::{
         PartitionIdRepartitionExec, RangeShuffleReaderExec, ShuffleReaderExec,
         ShuffleWriterExec, SortShuffleWriterExec, UnresolvedShuffleExec,
+        preserves_partitioning,
     },
     serde::scheduler::PartitionLocation,
 };
 use datafusion::arrow::datatypes::DataType;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::config::ConfigOptions;
+use datafusion::physical_expr::LexOrdering;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::ensure_requirements::EnsureRequirements;
 use datafusion::physical_plan::StatisticsArgs;
@@ -44,12 +47,13 @@ use datafusion::physical_plan::joins::{
 };
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::statistics::StatisticsContext;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{
-    ChildrenPropertiesMode, ExecutionPlan, Partitioning, ReplaceChildrenOptions,
-    replace_children_if_necessary,
+    ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties, Partitioning,
+    ReplaceChildrenOptions, replace_children_if_necessary,
 };
 
 use crate::physical_optimizer::join_selection::{
@@ -119,6 +123,7 @@ impl DistributedPlanner for DefaultDistributedPlanner {
         config: &ConfigOptions,
     ) -> Result<Vec<Arc<dyn ShuffleWriter>>> {
         info!("planning query stages for job {job_id}");
+        let execution_plan = gather_null_aware_probes(execution_plan)?;
         let (new_plan, mut stages) =
             self.plan_query_stages_internal(job_id, execution_plan, config)?;
         stages.push(create_shuffle_writer_with_config(
@@ -130,6 +135,119 @@ impl DistributedPlanner for DefaultDistributedPlanner {
         )?);
         Ok(stages)
     }
+}
+
+/// Whether `plan` merges all its input partitions into one.
+pub(crate) fn gathers_partitions(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    plan.is::<CoalescePartitionsExec>() || plan.is::<SortPreservingMergeExec>()
+}
+
+/// The order `join` relies on its probe (right) side to keep once that side is
+/// gathered into one partition, or `None` if the join doesn't keep it.
+///
+/// DataFusion sorts the probe side of a join that keeps its order below the
+/// join, and above it only merges the join's output partitions, so nothing
+/// restores an order lost when the probe is gathered.
+pub(crate) fn gathered_probe_ordering(join: &dyn ExecutionPlan) -> Option<LexOrdering> {
+    if !join.maintains_input_order()[1] {
+        return None;
+    }
+    let mut properties = join.children()[1].equivalence_properties().clone();
+    // The ordering leaves out a column that is constant within each partition,
+    // but the merged rows have to be sorted by it too.
+    properties.clear_per_partition_constants();
+    properties.output_ordering()
+}
+
+/// Gathers a join's `probe` side into one partition, merging by `ordering` if
+/// there is one.
+pub(crate) fn gather_probe(
+    probe: Arc<dyn ExecutionPlan>,
+    ordering: Option<LexOrdering>,
+) -> Arc<dyn ExecutionPlan> {
+    match ordering {
+        Some(ordering) => Arc::new(SortPreservingMergeExec::new(ordering, probe)),
+        None => Arc::new(CoalescePartitionsExec::new(probe)),
+    }
+}
+
+/// The probe side of `join`, gathered into one partition. It stays gathered
+/// however many partitions it reports, as some scans report one output partition
+/// during planning but expand to more when the distributed stage is built.
+fn gathered_probe(join: &HashJoinExec) -> Arc<dyn ExecutionPlan> {
+    let probe = Arc::clone(join.right());
+    if gathers_partitions(&probe) {
+        probe
+    } else {
+        gather_probe(probe, gathered_probe_ordering(join))
+    }
+}
+
+fn is_null_aware_join(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    plan.downcast_ref::<HashJoinExec>()
+        .is_some_and(|join| join.null_aware)
+}
+
+/// Gathers the probe side of each null-aware join, and sorts the input of each
+/// `SortPreservingMergeExec` above one that is no longer in order.
+///
+/// One merge can't keep every order the separate probe partitions had. It loses
+/// one by a column constant within each partition, such as a literal in each
+/// branch of a `UNION ALL`, which DataFusion leaves out of the sorts below the
+/// join, and all but one of the independent orders of a file sorted several ways.
+fn gather_null_aware_probes(
+    plan: Arc<dyn ExecutionPlan>,
+) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+    let gathered = plan.transform_up(|node| {
+        let children: Vec<Arc<dyn ExecutionPlan>> = if let Some(join) =
+            node.downcast_ref::<HashJoinExec>()
+            && join.null_aware
+        {
+            vec![Arc::clone(join.left()), gathered_probe(join)]
+        } else if let Some(merge) = node.downcast_ref::<SortPreservingMergeExec>()
+            && !merge
+                .input()
+                .equivalence_properties()
+                .ordering_satisfy(merge.expr().clone())?
+            && merge
+                .input()
+                .exists(|input| Ok(is_null_aware_join(input)))?
+        {
+            let input = without_merge_fetch(Arc::clone(merge.input()))?;
+            let sort = SortExec::new(merge.expr().clone(), input)
+                .with_fetch(merge.fetch())
+                .with_preserve_partitioning(true);
+            vec![Arc::new(sort)]
+        } else {
+            return Ok(Transformed::no(node));
+        };
+        Ok(Transformed::yes(replace_children_if_necessary(
+            node, children,
+        )?))
+    })?;
+    Ok(gathered.data)
+}
+
+/// Removes the row limit that a merge above `input` pushed down to the null-aware
+/// join, which would keep the first rows of an order the merge no longer gets.
+fn without_merge_fetch(
+    input: Arc<dyn ExecutionPlan>,
+) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+    let unlimited = input.transform_down(|node| {
+        let recursion = if is_null_aware_join(&node) {
+            TreeNodeRecursion::Jump
+        } else if preserves_partitioning(node.as_ref()) {
+            TreeNodeRecursion::Continue
+        } else {
+            return Ok(Transformed::new(node, false, TreeNodeRecursion::Jump));
+        };
+        let without_fetch = node.fetch().and_then(|_| node.with_fetch(None));
+        Ok(match without_fetch {
+            Some(node) => Transformed::new(node, true, recursion),
+            None => Transformed::new(node, false, recursion),
+        })
+    })?;
+    Ok(unlimited.data)
 }
 
 impl DefaultDistributedPlanner {
@@ -193,7 +311,7 @@ impl DefaultDistributedPlanner {
                 vec![broadcast_left, probe],
                 ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
             )?;
-            // A null-aware join must keep the coalesce over its probe side, but
+            // A null-aware join must keep the gather over its probe side, but
             // `EnsureRequirements` removes it if it reruns over this stage at a
             // boundary above. Close the stage at the join so it cannot.
             if null_aware {
@@ -467,7 +585,7 @@ impl DefaultDistributedPlanner {
     }
 
     /// Lowers a null-aware anti join to the only shape supported correctly by
-    /// DataFusion's in-process hash join: collect the build side and coalesce
+    /// DataFusion's in-process hash join: collect the build side and gather
     /// the probe side so one task owns all shared null/visited state.
     fn lower_null_aware_join(
         hash_join: &HashJoinExec,
@@ -490,23 +608,10 @@ impl DefaultDistributedPlanner {
             )));
         }
 
-        // Always keep an explicit coalesce. Some scans report one output
-        // partition during planning but expand to multiple partitions when the
-        // distributed stage is built.
-        let right: Arc<dyn ExecutionPlan> = if hash_join
-            .right()
-            .downcast_ref::<CoalescePartitionsExec>()
-            .is_some()
-        {
-            hash_join.right().clone()
-        } else {
-            Arc::new(CoalescePartitionsExec::new(hash_join.right().clone()))
-        };
-
         hash_join
             .builder()
             .with_partition_mode(PartitionMode::CollectLeft)
-            .with_new_children(vec![hash_join.left().clone(), right])?
+            .with_new_children(vec![hash_join.left().clone(), gathered_probe(hash_join)])?
             .build_exec()
             .map_err(Into::into)
     }
@@ -1691,6 +1796,53 @@ order by
                 .partition_count(),
             1
         );
+    }
+
+    /// A null-aware join that keeps its probe side's order reads the probe
+    /// partitions merged by that order.
+    #[test]
+    fn null_aware_join_merges_an_ordered_probe() -> Result<(), BallistaError> {
+        use datafusion::common::{JoinType, NullEquality};
+        use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+        use datafusion::physical_plan::joins::PartitionMode;
+
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new_default(Arc::new(
+            Column::new("a", 0),
+        ))])
+        .unwrap();
+        let probe = Arc::new(
+            SortExec::new(ordering.clone(), scan_with_file_groups(2))
+                .with_preserve_partitioning(true),
+        );
+        let join = Arc::new(HashJoinExec::try_new(
+            scan_with_file_groups(1),
+            probe,
+            vec![(
+                Arc::new(Column::new("a", 0)) as _,
+                Arc::new(Column::new("a", 0)) as _,
+            )],
+            None,
+            &JoinType::RightAnti,
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+            true,
+        )?);
+        let stages = stages_of(Arc::new(SortPreservingMergeExec::new(ordering, join)))?;
+
+        assert_plan!(stages[1].as_ref(), @r"
+        ShuffleWriterExec: partitioning: UnknownPartitioning(2)
+          SortExec: expr=[a@0 ASC], preserve_partitioning=[true]
+            DataSourceExec: file_groups={2 groups: [[file0.parquet], [file1.parquet]]}, projection=[a], file_type=parquet
+        ");
+        assert_plan!(stages[2].as_ref(), @r"
+        ShuffleWriterExec: partitioning: UnknownPartitioning(1)
+          HashJoinExec: mode=CollectLeft, join_type=RightAnti, accumulator=MinMaxLeftAccumulator, on=[(a@0, a@0)], null_aware
+            UnresolvedShuffleExec: stage=1, broadcast=true, upstream_partitions: 1
+            SortPreservingMergeExec: [a@0 ASC]
+              UnresolvedShuffleExec: stage=2, partitioning: UnknownPartitioning(2)
+        ");
+        Ok(())
     }
 
     #[test]

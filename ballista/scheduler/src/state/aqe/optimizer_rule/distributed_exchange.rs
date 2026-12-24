@@ -16,6 +16,7 @@
 // under the License.
 
 use crate::physical_optimizer::join_selection::collect_left_broadcast_safe;
+use crate::planner::{gather_probe, gathered_probe_ordering, gathers_partitions};
 use crate::state::aqe::adapter::BallistaAdapter;
 use crate::state::aqe::execution_plan::{AdaptiveDatafusionExec, ExchangeExec};
 use crate::state::task_builder::branch_splits;
@@ -76,20 +77,25 @@ impl DistributedExchangeRule {
         // probe-side NULL state with in-process atomics, and a nested-loop join
         // tracks matched build rows the same way. Such a join running once per
         // probe partition therefore produces duplicate or incorrect output.
-        // This is the final plan-mutating rule, so enforce an explicit
-        // probe-side coalesce here after DataFusion's optimizers have finished.
+        // This is the final plan-mutating rule, so gather the probe side
+        // explicitly here after DataFusion's optimizers have finished.
         // Add an exchange when the subtree has no existing boundary, unless it
-        // is a scan small enough to read inline.
+        // is a scan small enough to read inline. An ordered scan gets one too,
+        // as below any other `SortPreservingMergeExec`.
         if probe_needs_one_task(&execution_plan)
             && let [left, right] = execution_plan.children().as_slice()
-            && right.downcast_ref::<CoalescePartitionsExec>().is_none()
+            && !gathers_partitions(right)
         {
+            let ordering = gathered_probe_ordering(execution_plan.as_ref());
             let left = Arc::clone(left);
             let right = Arc::clone(right);
             let right = if !is_stage_boundary(&right)
                 && !matches!(nearest_exchange_status(&right), ExchangeStatus::Unresolved)
-                && !is_inlinable_scan_pipeline(&right, broadcast_threshold_bytes(config))?
-            {
+                && (ordering.is_some()
+                    || !is_inlinable_scan_pipeline(
+                        &right,
+                        broadcast_threshold_bytes(config),
+                    )?) {
                 Arc::new(ExchangeExec::new(
                     right,
                     None,
@@ -99,7 +105,7 @@ impl DistributedExchangeRule {
             } else {
                 right
             };
-            let right = Arc::new(CoalescePartitionsExec::new(right));
+            let right = gather_probe(right, ordering);
             return Ok(Transformed::yes(execution_plan.replace_children(
                 vec![left, right],
                 ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
@@ -566,6 +572,45 @@ mod tests {
             CoalescePartitionsExec
               ExchangeExec: partitioning=None, plan_id=0, stage_id=pending, stage_resolved=false
                 StatisticsExec: col_count=1, row_count=Absent
+        ");
+    }
+
+    /// A null-aware join that keeps its probe side's order reads the probe
+    /// partitions merged by that order.
+    #[test]
+    fn null_aware_join_merges_an_ordered_probe() {
+        use datafusion::common::{JoinType, NullEquality};
+
+        let join = Arc::new(
+            HashJoinExec::try_new(
+                leaf_exec(),
+                sorted_into_one_partition(leaf_exec()),
+                vec![(
+                    Arc::new(Column::new("a", 0)) as _,
+                    Arc::new(Column::new("a", 0)) as _,
+                )],
+                None,
+                &JoinType::RightAnti,
+                None,
+                PartitionMode::CollectLeft,
+                NullEquality::NullEqualsNothing,
+                true,
+            )
+            .unwrap(),
+        );
+
+        let result = DistributedExchangeRule::default()
+            .optimize(join, &config())
+            .unwrap();
+
+        assert_plan!(result.as_ref(), @r"
+        AdaptiveDatafusionExec: is_final=false, plan_id=1, stage_id=pending, stage_resolved=false
+          HashJoinExec: mode=CollectLeft, join_type=RightAnti, accumulator=MinMaxLeftAccumulator, on=[(a@0, a@0)], null_aware
+            StatisticsExec: col_count=1, row_count=Absent
+            SortPreservingMergeExec: [a@0 ASC]
+              ExchangeExec: partitioning=None, plan_id=0, stage_id=pending, stage_resolved=false
+                SortExec: expr=[a@0 ASC], preserve_partitioning=[false]
+                  StatisticsExec: col_count=1, row_count=Absent
         ");
     }
 
