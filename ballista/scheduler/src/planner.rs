@@ -35,6 +35,7 @@ use ballista_core::{
     serde::scheduler::PartitionLocation,
 };
 use datafusion::arrow::datatypes::DataType;
+use datafusion::common::not_impl_err;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::config::ConfigOptions;
 use datafusion::physical_expr::LexOrdering;
@@ -213,7 +214,7 @@ fn gather_null_aware_probes(
                 .input()
                 .exists(|input| Ok(is_null_aware_join(input)))?
         {
-            let input = without_merge_fetch(Arc::clone(merge.input()))?;
+            let input = without_merge_fetch(merge)?;
             let sort = SortExec::new(merge.expr().clone(), input)
                 .with_fetch(merge.fetch())
                 .with_preserve_partitioning(true);
@@ -228,12 +229,15 @@ fn gather_null_aware_probes(
     Ok(gathered.data)
 }
 
-/// Removes the row limit that a merge above `input` pushed down to the null-aware
-/// join, which would keep the first rows of an order the merge no longer gets.
+/// The input of `merge` without the row limit `merge` pushed down to a
+/// null-aware join, which would keep the first rows of another order.
+///
+/// Errors if a limit is left on or above the join, as it may be one of the
+/// query's own.
 fn without_merge_fetch(
-    input: Arc<dyn ExecutionPlan>,
+    merge: &SortPreservingMergeExec,
 ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
-    let unlimited = input.transform_down(|node| {
+    let input = Arc::clone(merge.input()).transform_down(|node| {
         let recursion = if is_null_aware_join(&node) {
             TreeNodeRecursion::Jump
         } else if preserves_partitioning(node.as_ref()) {
@@ -241,13 +245,26 @@ fn without_merge_fetch(
         } else {
             return Ok(Transformed::new(node, false, TreeNodeRecursion::Jump));
         };
-        let without_fetch = node.fetch().and_then(|_| node.with_fetch(None));
+        let without_fetch = (node.fetch().is_some() && node.fetch() == merge.fetch())
+            .then(|| node.with_fetch(None))
+            .flatten();
         Ok(match without_fetch {
             Some(node) => Transformed::new(node, true, recursion),
             None => Transformed::new(node, false, recursion),
         })
     })?;
-    Ok(unlimited.data)
+    let has_limit = input.data.exists(|node| {
+        Ok(node.fetch().is_some()
+            && node.exists(|below| Ok(is_null_aware_join(below)))?)
+    })?;
+    if has_limit {
+        return not_impl_err!(
+            "a distributed NOT IN with a LIMIT below ORDER BY {}: the order is lost \
+             when the join runs in one task",
+            merge.expr()
+        );
+    }
+    Ok(input.data)
 }
 
 impl DefaultDistributedPlanner {

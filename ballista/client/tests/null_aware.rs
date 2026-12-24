@@ -306,6 +306,32 @@ mod null_aware {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// A limit that DataFusion pushes through a `UNION ALL` into the join can't be
+    /// told from the query's own, so the query fails rather than drop rows.
+    #[tokio::test]
+    async fn not_in_refuses_a_limit_by_a_lost_order() {
+        let tmp = TempDir::new().unwrap();
+        write_probes_and_vals(tmp.path());
+        let ctx = SessionContext::standalone_with_state(ballista_state(&[(
+            "ballista.planner.adaptive.enabled",
+            "false",
+        )]))
+        .await
+        .unwrap();
+        register_parquet_tables(&ctx, tmp.path()).await;
+
+        const NOT_IN: &str = "SELECT id, rev FROM probes_two_orders WHERE k NOT IN \
+             (SELECT v FROM vals WHERE v IS NOT NULL ORDER BY v LIMIT 50)";
+        let sql = format!("{NOT_IN} UNION ALL {NOT_IN} ORDER BY id LIMIT 6001");
+        let error = ctx.sql(&sql).await.unwrap().collect().await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("a distributed NOT IN with a LIMIT below ORDER BY id@0"),
+            "{error}"
+        );
+    }
+
     async fn register_parquet_tables(ctx: &SessionContext, dir: &Path) {
         let by = |column| vec![col(column).sort(true, false)];
         for (name, table, orders) in [
