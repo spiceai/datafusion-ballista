@@ -927,7 +927,7 @@ mod test {
         let wake_counter = Arc::new(WakeCounter::default());
         let waker = waker_ref(&wake_counter);
         let mut context = Context::from_waker(&waker);
-        let mut tasks_drained = Box::pin(TasksDrainedFuture(executor.clone()));
+        let mut tasks_drained = std::pin::pin!(TasksDrainedFuture(executor.clone()));
         assert_eq!(tasks_drained.as_mut().poll(&mut context), Poll::Pending);
         assert!(
             executor
@@ -977,7 +977,7 @@ mod test {
         let wake_counter = Arc::new(WakeCounter::default());
         let waker = waker_ref(&wake_counter);
         let mut context = Context::from_waker(&waker);
-        let mut tasks_drained = Box::pin(TasksDrainedFuture(executor.clone()));
+        let mut tasks_drained = std::pin::pin!(TasksDrainedFuture(executor.clone()));
         assert_eq!(tasks_drained.as_mut().poll(&mut context), Poll::Pending);
 
         assert!(

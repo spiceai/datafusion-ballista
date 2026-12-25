@@ -845,7 +845,7 @@ mod tests {
             until(UNWIND_WITHIN, || executor.active_task_count() == 1).await,
             "a task waiting for its vcore is not tracked by the executor"
         );
-        let mut drained = Box::pin(TasksDrainedFuture(Arc::clone(&executor)));
+        let mut drained = std::pin::pin!(TasksDrainedFuture(Arc::clone(&executor)));
         assert!(futures::poll!(drained.as_mut()).is_pending());
 
         assert!(
