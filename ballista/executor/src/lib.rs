@@ -368,7 +368,7 @@ pub mod alloc_accounting {
 }
 /// Connection pool for `BallistaClient` instances.
 mod client_pool;
-/// Execution plan for collecting distributed query results into a single partition.
+// Documented in the module itself, so its intra-doc links resolve there.
 pub mod collect;
 /// Command-line configuration for the executor binary.
 #[cfg(feature = "build-binary")]

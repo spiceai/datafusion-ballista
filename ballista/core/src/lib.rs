@@ -92,7 +92,7 @@ pub mod ids;
 pub mod kll;
 /// Object store configuration and utilities for distributed file access.
 pub mod object_store;
-/// Ballista-specific logical optimizer rules.
+// Documented in the module itself, so its intra-doc links resolve there.
 pub mod optimizer;
 /// Query planning utilities for distributed execution.
 pub mod planner;
@@ -114,9 +114,9 @@ pub mod sort_key;
 pub mod test_utils;
 /// General utility functions for Ballista operations.
 pub mod utils;
-/// Lending a task's vcore while all of the task waits on remote I/O.
+// Documented in the module itself, so its intra-doc links resolve there.
 pub mod vcore_permit;
-/// Version checks between Ballista clients and schedulers.
+// Documented in the module itself, so its intra-doc links resolve there.
 pub mod version;
 
 ///

@@ -56,9 +56,8 @@ pub mod adaptive {
     pub use super::aqe::adaptive_rules::{AdaptiveRule, AdaptiveRules};
     pub use super::aqe::execution_plan::ExchangeExec;
 }
-/// Links the jobs behind a `DataFrame::cache()` query so none of them blocks.
+// Documented in the modules themselves, so their intra-doc links resolve there.
 pub(crate) mod cache_linker;
-/// Cross-job registry of materialized `DataFrame::cache()` results.
 pub mod cache_registry;
 mod distributed_explain;
 /// Execution graph representation and management.
