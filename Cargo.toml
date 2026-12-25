@@ -108,12 +108,12 @@ url-escape = { version = "0.1.2" }
 utoipa = { version = "6.0", default-features = false, features = ["macros"] }
 uuid = { version = "1.23", features = ["v4", "v7"] }
 
-# Vortex columnar format dependencies from spiceai fork (branch: spiceai-55, vortex 0.86.1)
-vortex-array = { git = "https://github.com/spiceai/vortex.git", rev = "806e48da24401eab673ef88ea93863cf8b1035e7", default-features = false }
-vortex-arrow = { git = "https://github.com/spiceai/vortex.git", rev = "806e48da24401eab673ef88ea93863cf8b1035e7", default-features = false }
-vortex-error = { git = "https://github.com/spiceai/vortex.git", rev = "806e48da24401eab673ef88ea93863cf8b1035e7", default-features = false }
-vortex-ipc = { git = "https://github.com/spiceai/vortex.git", rev = "806e48da24401eab673ef88ea93863cf8b1035e7", default-features = false }
-vortex-session = { git = "https://github.com/spiceai/vortex.git", rev = "806e48da24401eab673ef88ea93863cf8b1035e7", default-features = false }
+# Vortex columnar format dependencies from spiceai fork (branch: spiceai-56-patches)
+vortex-array = { git = "https://github.com/spiceai/vortex.git", rev = "8e76de52f45c1f5752298fa2f19deb12a17e53ec", default-features = false }
+vortex-arrow = { git = "https://github.com/spiceai/vortex.git", rev = "8e76de52f45c1f5752298fa2f19deb12a17e53ec", default-features = false }
+vortex-error = { git = "https://github.com/spiceai/vortex.git", rev = "8e76de52f45c1f5752298fa2f19deb12a17e53ec", default-features = false }
+vortex-ipc = { git = "https://github.com/spiceai/vortex.git", rev = "8e76de52f45c1f5752298fa2f19deb12a17e53ec", default-features = false }
+vortex-session = { git = "https://github.com/spiceai/vortex.git", rev = "8e76de52f45c1f5752298fa2f19deb12a17e53ec", default-features = false }
 
 # cargo build --profile release-lto
 [profile.release-lto]

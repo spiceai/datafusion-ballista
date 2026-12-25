@@ -27,6 +27,7 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Cursor, Read, Write};
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::LazyLock;
 use std::task::{Context, Poll};
 
 use datafusion::arrow::datatypes::SchemaRef;
@@ -38,9 +39,15 @@ use log::debug;
 
 use datafusion::arrow::array::ArrayRef as ArrowArrayRef;
 use datafusion::arrow::datatypes::Schema;
+use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::session::DTypeSession;
 use vortex_array::iter::ArrayIteratorAdapter;
-use vortex_array::{ArrayRef, VortexSessionExecute, legacy_session};
+use vortex_array::memory::MemorySession;
+use vortex_array::optimizer::kernels::KernelSession;
+use vortex_array::scalar_fn::session::ScalarFnSession;
+use vortex_array::session::ArraySession;
+use vortex_array::{ArrayRef, VortexSessionExecute};
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::VortexResult;
 use vortex_ipc::iterator::{ArrayIteratorIPC, SyncIPCReader};
@@ -49,10 +56,21 @@ use vortex_session::VortexSession;
 use crate::error::BallistaError;
 use crate::serde::scheduler::PartitionStats;
 
-/// The Vortex session shuffle data is encoded and decoded with: Vortex's global
-/// session, which registers every canonical encoding and the Arrow conversions.
+/// The process-wide Vortex session shuffle data is encoded and decoded with. It
+/// registers every canonical encoding and the Arrow conversions.
 pub fn vortex_session() -> &'static VortexSession {
-    legacy_session()
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty()
+            .with::<DTypeSession>()
+            .with::<ArraySession>()
+            .with::<KernelSession>()
+            .with::<ScalarFnSession>()
+            .with::<AggregateFnSession>()
+            .with::<MemorySession>();
+        vortex_arrow::initialize(&session);
+        session
+    });
+    &SESSION
 }
 
 /// Converts a record batch into a Vortex struct array.
