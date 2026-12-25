@@ -64,6 +64,11 @@ class PhysicalDurationFormat(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     PHYSICAL_DURATION_FORMAT_ISO8601: _ClassVar[PhysicalDurationFormat]
     PHYSICAL_DURATION_FORMAT_PRETTY: _ClassVar[PhysicalDurationFormat]
 
+class ObjectVersionType(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    OBJECT_VERSION_TYPE_E_TAG: _ClassVar[ObjectVersionType]
+    OBJECT_VERSION_TYPE_VERSION: _ClassVar[ObjectVersionType]
+
 class ArrowIpcFormat(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     ARROW_IPC_FORMAT_FILE: _ClassVar[ArrowIpcFormat]
@@ -122,6 +127,8 @@ Overwrite: InsertOp
 Replace: InsertOp
 PHYSICAL_DURATION_FORMAT_ISO8601: PhysicalDurationFormat
 PHYSICAL_DURATION_FORMAT_PRETTY: PhysicalDurationFormat
+OBJECT_VERSION_TYPE_E_TAG: ObjectVersionType
+OBJECT_VERSION_TYPE_VERSION: ObjectVersionType
 ARROW_IPC_FORMAT_FILE: ArrowIpcFormat
 ARROW_IPC_FORMAT_STREAM: ArrowIpcFormat
 COLLECT_LEFT: PartitionMode
@@ -237,7 +244,7 @@ class SortExprNodeCollection(_message.Message):
     def __init__(self, sort_expr_nodes: _Optional[_Iterable[_Union[SortExprNode, _Mapping]]] = ...) -> None: ...
 
 class ListingTableScanNode(_message.Message):
-    __slots__ = ("table_name", "paths", "file_extension", "projection", "schema", "filters", "table_partition_cols", "csv", "parquet", "avro", "json", "arrow", "vortex", "file_sort_order", "fetch", "skip")
+    __slots__ = ("table_name", "paths", "file_extension", "projection", "schema", "filters", "table_partition_cols", "csv", "parquet", "avro", "json", "arrow", "vortex", "file_sort_order", "fetch", "skip", "object_versioning_type")
     TABLE_NAME_FIELD_NUMBER: _ClassVar[int]
     PATHS_FIELD_NUMBER: _ClassVar[int]
     FILE_EXTENSION_FIELD_NUMBER: _ClassVar[int]
@@ -254,6 +261,7 @@ class ListingTableScanNode(_message.Message):
     FILE_SORT_ORDER_FIELD_NUMBER: _ClassVar[int]
     FETCH_FIELD_NUMBER: _ClassVar[int]
     SKIP_FIELD_NUMBER: _ClassVar[int]
+    OBJECT_VERSIONING_TYPE_FIELD_NUMBER: _ClassVar[int]
     table_name: TableReference
     paths: _containers.RepeatedScalarFieldContainer[str]
     file_extension: str
@@ -270,7 +278,8 @@ class ListingTableScanNode(_message.Message):
     file_sort_order: _containers.RepeatedCompositeFieldContainer[SortExprNodeCollection]
     fetch: int
     skip: int
-    def __init__(self, table_name: _Optional[_Union[TableReference, _Mapping]] = ..., paths: _Optional[_Iterable[str]] = ..., file_extension: _Optional[str] = ..., projection: _Optional[_Union[ProjectionColumns, _Mapping]] = ..., schema: _Optional[_Union[_datafusion_common_pb2.Schema, _Mapping]] = ..., filters: _Optional[_Iterable[_Union[LogicalExprNode, _Mapping]]] = ..., table_partition_cols: _Optional[_Iterable[_Union[PartitionColumn, _Mapping]]] = ..., csv: _Optional[_Union[_datafusion_common_pb2.CsvFormat, _Mapping]] = ..., parquet: _Optional[_Union[_datafusion_common_pb2.ParquetFormat, _Mapping]] = ..., avro: _Optional[_Union[_datafusion_common_pb2.AvroFormat, _Mapping]] = ..., json: _Optional[_Union[_datafusion_common_pb2.NdJsonFormat, _Mapping]] = ..., arrow: _Optional[_Union[_datafusion_common_pb2.ArrowFormat, _Mapping]] = ..., vortex: _Optional[_Union[_datafusion_common_pb2.VortexFormat, _Mapping]] = ..., file_sort_order: _Optional[_Iterable[_Union[SortExprNodeCollection, _Mapping]]] = ..., fetch: _Optional[int] = ..., skip: _Optional[int] = ...) -> None: ...
+    object_versioning_type: ObjectVersionType
+    def __init__(self, table_name: _Optional[_Union[TableReference, _Mapping]] = ..., paths: _Optional[_Iterable[str]] = ..., file_extension: _Optional[str] = ..., projection: _Optional[_Union[ProjectionColumns, _Mapping]] = ..., schema: _Optional[_Union[_datafusion_common_pb2.Schema, _Mapping]] = ..., filters: _Optional[_Iterable[_Union[LogicalExprNode, _Mapping]]] = ..., table_partition_cols: _Optional[_Iterable[_Union[PartitionColumn, _Mapping]]] = ..., csv: _Optional[_Union[_datafusion_common_pb2.CsvFormat, _Mapping]] = ..., parquet: _Optional[_Union[_datafusion_common_pb2.ParquetFormat, _Mapping]] = ..., avro: _Optional[_Union[_datafusion_common_pb2.AvroFormat, _Mapping]] = ..., json: _Optional[_Union[_datafusion_common_pb2.NdJsonFormat, _Mapping]] = ..., arrow: _Optional[_Union[_datafusion_common_pb2.ArrowFormat, _Mapping]] = ..., vortex: _Optional[_Union[_datafusion_common_pb2.VortexFormat, _Mapping]] = ..., file_sort_order: _Optional[_Iterable[_Union[SortExprNodeCollection, _Mapping]]] = ..., fetch: _Optional[int] = ..., skip: _Optional[int] = ..., object_versioning_type: _Optional[_Union[ObjectVersionType, str]] = ...) -> None: ...
 
 class ViewTableScanNode(_message.Message):
     __slots__ = ("table_name", "input", "schema", "projection", "definition", "fetch", "skip")
@@ -1768,7 +1777,7 @@ class PhysicalAggregateExprNode(_message.Message):
     def __init__(self, user_defined_aggr_function: _Optional[str] = ..., expr: _Optional[_Iterable[_Union[PhysicalExprNode, _Mapping]]] = ..., ordering_req: _Optional[_Iterable[_Union[PhysicalSortExprNode, _Mapping]]] = ..., distinct: _Optional[bool] = ..., ignore_nulls: _Optional[bool] = ..., fun_definition: _Optional[bytes] = ..., human_display: _Optional[str] = ..., is_reversed: _Optional[bool] = ...) -> None: ...
 
 class PhysicalWindowExprNode(_message.Message):
-    __slots__ = ("user_defined_aggr_function", "user_defined_window_function", "args", "partition_by", "order_by", "window_frame", "name", "fun_definition", "ignore_nulls", "distinct")
+    __slots__ = ("user_defined_aggr_function", "user_defined_window_function", "args", "partition_by", "order_by", "window_frame", "name", "fun_definition", "ignore_nulls", "distinct", "filter", "is_reversed", "ordering_req")
     USER_DEFINED_AGGR_FUNCTION_FIELD_NUMBER: _ClassVar[int]
     USER_DEFINED_WINDOW_FUNCTION_FIELD_NUMBER: _ClassVar[int]
     ARGS_FIELD_NUMBER: _ClassVar[int]
@@ -1779,6 +1788,9 @@ class PhysicalWindowExprNode(_message.Message):
     FUN_DEFINITION_FIELD_NUMBER: _ClassVar[int]
     IGNORE_NULLS_FIELD_NUMBER: _ClassVar[int]
     DISTINCT_FIELD_NUMBER: _ClassVar[int]
+    FILTER_FIELD_NUMBER: _ClassVar[int]
+    IS_REVERSED_FIELD_NUMBER: _ClassVar[int]
+    ORDERING_REQ_FIELD_NUMBER: _ClassVar[int]
     user_defined_aggr_function: str
     user_defined_window_function: str
     args: _containers.RepeatedCompositeFieldContainer[PhysicalExprNode]
@@ -1789,7 +1801,10 @@ class PhysicalWindowExprNode(_message.Message):
     fun_definition: bytes
     ignore_nulls: bool
     distinct: bool
-    def __init__(self, user_defined_aggr_function: _Optional[str] = ..., user_defined_window_function: _Optional[str] = ..., args: _Optional[_Iterable[_Union[PhysicalExprNode, _Mapping]]] = ..., partition_by: _Optional[_Iterable[_Union[PhysicalExprNode, _Mapping]]] = ..., order_by: _Optional[_Iterable[_Union[PhysicalSortExprNode, _Mapping]]] = ..., window_frame: _Optional[_Union[WindowFrame, _Mapping]] = ..., name: _Optional[str] = ..., fun_definition: _Optional[bytes] = ..., ignore_nulls: _Optional[bool] = ..., distinct: _Optional[bool] = ...) -> None: ...
+    filter: PhysicalExprNode
+    is_reversed: bool
+    ordering_req: _containers.RepeatedCompositeFieldContainer[PhysicalSortExprNode]
+    def __init__(self, user_defined_aggr_function: _Optional[str] = ..., user_defined_window_function: _Optional[str] = ..., args: _Optional[_Iterable[_Union[PhysicalExprNode, _Mapping]]] = ..., partition_by: _Optional[_Iterable[_Union[PhysicalExprNode, _Mapping]]] = ..., order_by: _Optional[_Iterable[_Union[PhysicalSortExprNode, _Mapping]]] = ..., window_frame: _Optional[_Union[WindowFrame, _Mapping]] = ..., name: _Optional[str] = ..., fun_definition: _Optional[bytes] = ..., ignore_nulls: _Optional[bool] = ..., distinct: _Optional[bool] = ..., filter: _Optional[_Union[PhysicalExprNode, _Mapping]] = ..., is_reversed: _Optional[bool] = ..., ordering_req: _Optional[_Iterable[_Union[PhysicalSortExprNode, _Mapping]]] = ...) -> None: ...
 
 class PhysicalIsNull(_message.Message):
     __slots__ = ("expr",)
@@ -2028,7 +2043,7 @@ class ProjectionExprs(_message.Message):
     def __init__(self, projections: _Optional[_Iterable[_Union[ProjectionExpr, _Mapping]]] = ...) -> None: ...
 
 class FileScanExecConf(_message.Message):
-    __slots__ = ("file_groups", "schema", "projection", "limit", "statistics", "table_partition_cols", "object_store_url", "output_ordering", "constraints", "batch_size", "projection_exprs", "output_partitioning", "file_compression_type", "preserve_order")
+    __slots__ = ("file_groups", "schema", "projection", "limit", "statistics", "table_partition_cols", "object_store_url", "output_ordering", "constraints", "batch_size", "projection_exprs", "output_partitioning", "file_compression_type", "preserve_order", "object_versioning_type")
     FILE_GROUPS_FIELD_NUMBER: _ClassVar[int]
     SCHEMA_FIELD_NUMBER: _ClassVar[int]
     PROJECTION_FIELD_NUMBER: _ClassVar[int]
@@ -2043,6 +2058,7 @@ class FileScanExecConf(_message.Message):
     OUTPUT_PARTITIONING_FIELD_NUMBER: _ClassVar[int]
     FILE_COMPRESSION_TYPE_FIELD_NUMBER: _ClassVar[int]
     PRESERVE_ORDER_FIELD_NUMBER: _ClassVar[int]
+    OBJECT_VERSIONING_TYPE_FIELD_NUMBER: _ClassVar[int]
     file_groups: _containers.RepeatedCompositeFieldContainer[FileGroup]
     schema: _datafusion_common_pb2.Schema
     projection: _containers.RepeatedScalarFieldContainer[int]
@@ -2057,26 +2073,29 @@ class FileScanExecConf(_message.Message):
     output_partitioning: Partitioning
     file_compression_type: _datafusion_common_pb2.CompressionTypeVariant
     preserve_order: bool
-    def __init__(self, file_groups: _Optional[_Iterable[_Union[FileGroup, _Mapping]]] = ..., schema: _Optional[_Union[_datafusion_common_pb2.Schema, _Mapping]] = ..., projection: _Optional[_Iterable[int]] = ..., limit: _Optional[_Union[ScanLimit, _Mapping]] = ..., statistics: _Optional[_Union[_datafusion_common_pb2.Statistics, _Mapping]] = ..., table_partition_cols: _Optional[_Iterable[str]] = ..., object_store_url: _Optional[str] = ..., output_ordering: _Optional[_Iterable[_Union[PhysicalSortExprNodeCollection, _Mapping]]] = ..., constraints: _Optional[_Union[_datafusion_common_pb2.Constraints, _Mapping]] = ..., batch_size: _Optional[int] = ..., projection_exprs: _Optional[_Union[ProjectionExprs, _Mapping]] = ..., output_partitioning: _Optional[_Union[Partitioning, _Mapping]] = ..., file_compression_type: _Optional[_Union[_datafusion_common_pb2.CompressionTypeVariant, str]] = ..., preserve_order: _Optional[bool] = ...) -> None: ...
+    object_versioning_type: ObjectVersionType
+    def __init__(self, file_groups: _Optional[_Iterable[_Union[FileGroup, _Mapping]]] = ..., schema: _Optional[_Union[_datafusion_common_pb2.Schema, _Mapping]] = ..., projection: _Optional[_Iterable[int]] = ..., limit: _Optional[_Union[ScanLimit, _Mapping]] = ..., statistics: _Optional[_Union[_datafusion_common_pb2.Statistics, _Mapping]] = ..., table_partition_cols: _Optional[_Iterable[str]] = ..., object_store_url: _Optional[str] = ..., output_ordering: _Optional[_Iterable[_Union[PhysicalSortExprNodeCollection, _Mapping]]] = ..., constraints: _Optional[_Union[_datafusion_common_pb2.Constraints, _Mapping]] = ..., batch_size: _Optional[int] = ..., projection_exprs: _Optional[_Union[ProjectionExprs, _Mapping]] = ..., output_partitioning: _Optional[_Union[Partitioning, _Mapping]] = ..., file_compression_type: _Optional[_Union[_datafusion_common_pb2.CompressionTypeVariant, str]] = ..., preserve_order: _Optional[bool] = ..., object_versioning_type: _Optional[_Union[ObjectVersionType, str]] = ...) -> None: ...
 
 class ParquetScanExecNode(_message.Message):
-    __slots__ = ("base_conf", "predicate", "parquet_options", "sort_order_for_reorder", "reverse_row_groups", "metadata_size_hint")
+    __slots__ = ("base_conf", "predicate", "parquet_options", "sort_order_for_reorder", "reverse_row_groups", "metadata_size_hint", "reverse_rows")
     BASE_CONF_FIELD_NUMBER: _ClassVar[int]
     PREDICATE_FIELD_NUMBER: _ClassVar[int]
     PARQUET_OPTIONS_FIELD_NUMBER: _ClassVar[int]
     SORT_ORDER_FOR_REORDER_FIELD_NUMBER: _ClassVar[int]
     REVERSE_ROW_GROUPS_FIELD_NUMBER: _ClassVar[int]
     METADATA_SIZE_HINT_FIELD_NUMBER: _ClassVar[int]
+    REVERSE_ROWS_FIELD_NUMBER: _ClassVar[int]
     base_conf: FileScanExecConf
     predicate: PhysicalExprNode
     parquet_options: _datafusion_common_pb2.TableParquetOptions
     sort_order_for_reorder: PhysicalSortExprNodeCollection
     reverse_row_groups: bool
     metadata_size_hint: int
-    def __init__(self, base_conf: _Optional[_Union[FileScanExecConf, _Mapping]] = ..., predicate: _Optional[_Union[PhysicalExprNode, _Mapping]] = ..., parquet_options: _Optional[_Union[_datafusion_common_pb2.TableParquetOptions, _Mapping]] = ..., sort_order_for_reorder: _Optional[_Union[PhysicalSortExprNodeCollection, _Mapping]] = ..., reverse_row_groups: _Optional[bool] = ..., metadata_size_hint: _Optional[int] = ...) -> None: ...
+    reverse_rows: bool
+    def __init__(self, base_conf: _Optional[_Union[FileScanExecConf, _Mapping]] = ..., predicate: _Optional[_Union[PhysicalExprNode, _Mapping]] = ..., parquet_options: _Optional[_Union[_datafusion_common_pb2.TableParquetOptions, _Mapping]] = ..., sort_order_for_reorder: _Optional[_Union[PhysicalSortExprNodeCollection, _Mapping]] = ..., reverse_row_groups: _Optional[bool] = ..., metadata_size_hint: _Optional[int] = ..., reverse_rows: _Optional[bool] = ...) -> None: ...
 
 class CsvScanExecNode(_message.Message):
-    __slots__ = ("base_conf", "has_header", "delimiter", "quote", "escape", "comment", "newlines_in_values", "truncate_rows", "terminator")
+    __slots__ = ("base_conf", "has_header", "delimiter", "quote", "escape", "comment", "newlines_in_values", "truncate_rows", "terminator", "match_columns_by_header")
     BASE_CONF_FIELD_NUMBER: _ClassVar[int]
     HAS_HEADER_FIELD_NUMBER: _ClassVar[int]
     DELIMITER_FIELD_NUMBER: _ClassVar[int]
@@ -2086,6 +2105,7 @@ class CsvScanExecNode(_message.Message):
     NEWLINES_IN_VALUES_FIELD_NUMBER: _ClassVar[int]
     TRUNCATE_ROWS_FIELD_NUMBER: _ClassVar[int]
     TERMINATOR_FIELD_NUMBER: _ClassVar[int]
+    MATCH_COLUMNS_BY_HEADER_FIELD_NUMBER: _ClassVar[int]
     base_conf: FileScanExecConf
     has_header: bool
     delimiter: str
@@ -2095,7 +2115,8 @@ class CsvScanExecNode(_message.Message):
     newlines_in_values: bool
     truncate_rows: bool
     terminator: bytes
-    def __init__(self, base_conf: _Optional[_Union[FileScanExecConf, _Mapping]] = ..., has_header: _Optional[bool] = ..., delimiter: _Optional[str] = ..., quote: _Optional[str] = ..., escape: _Optional[str] = ..., comment: _Optional[str] = ..., newlines_in_values: _Optional[bool] = ..., truncate_rows: _Optional[bool] = ..., terminator: _Optional[bytes] = ...) -> None: ...
+    match_columns_by_header: bool
+    def __init__(self, base_conf: _Optional[_Union[FileScanExecConf, _Mapping]] = ..., has_header: _Optional[bool] = ..., delimiter: _Optional[str] = ..., quote: _Optional[str] = ..., escape: _Optional[str] = ..., comment: _Optional[str] = ..., newlines_in_values: _Optional[bool] = ..., truncate_rows: _Optional[bool] = ..., terminator: _Optional[bytes] = ..., match_columns_by_header: _Optional[bool] = ...) -> None: ...
 
 class JsonScanExecNode(_message.Message):
     __slots__ = ("base_conf", "newline_delimited")
@@ -2512,7 +2533,7 @@ class ColumnIndex(_message.Message):
     def __init__(self, index: _Optional[int] = ..., side: _Optional[_Union[_datafusion_common_pb2.JoinSide, str]] = ...) -> None: ...
 
 class PartitionedFile(_message.Message):
-    __slots__ = ("path", "size", "last_modified_ns", "partition_values", "range", "statistics", "arrow_schema")
+    __slots__ = ("path", "size", "last_modified_ns", "partition_values", "range", "statistics", "arrow_schema", "e_tag", "version")
     PATH_FIELD_NUMBER: _ClassVar[int]
     SIZE_FIELD_NUMBER: _ClassVar[int]
     LAST_MODIFIED_NS_FIELD_NUMBER: _ClassVar[int]
@@ -2520,6 +2541,8 @@ class PartitionedFile(_message.Message):
     RANGE_FIELD_NUMBER: _ClassVar[int]
     STATISTICS_FIELD_NUMBER: _ClassVar[int]
     ARROW_SCHEMA_FIELD_NUMBER: _ClassVar[int]
+    E_TAG_FIELD_NUMBER: _ClassVar[int]
+    VERSION_FIELD_NUMBER: _ClassVar[int]
     path: str
     size: int
     last_modified_ns: int
@@ -2527,7 +2550,9 @@ class PartitionedFile(_message.Message):
     range: FileRange
     statistics: _datafusion_common_pb2.Statistics
     arrow_schema: _datafusion_common_pb2.Schema
-    def __init__(self, path: _Optional[str] = ..., size: _Optional[int] = ..., last_modified_ns: _Optional[int] = ..., partition_values: _Optional[_Iterable[_Union[_datafusion_common_pb2.ScalarValue, _Mapping]]] = ..., range: _Optional[_Union[FileRange, _Mapping]] = ..., statistics: _Optional[_Union[_datafusion_common_pb2.Statistics, _Mapping]] = ..., arrow_schema: _Optional[_Union[_datafusion_common_pb2.Schema, _Mapping]] = ...) -> None: ...
+    e_tag: str
+    version: str
+    def __init__(self, path: _Optional[str] = ..., size: _Optional[int] = ..., last_modified_ns: _Optional[int] = ..., partition_values: _Optional[_Iterable[_Union[_datafusion_common_pb2.ScalarValue, _Mapping]]] = ..., range: _Optional[_Union[FileRange, _Mapping]] = ..., statistics: _Optional[_Union[_datafusion_common_pb2.Statistics, _Mapping]] = ..., arrow_schema: _Optional[_Union[_datafusion_common_pb2.Schema, _Mapping]] = ..., e_tag: _Optional[str] = ..., version: _Optional[str] = ...) -> None: ...
 
 class FileRange(_message.Message):
     __slots__ = ("start", "end")

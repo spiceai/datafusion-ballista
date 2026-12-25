@@ -214,14 +214,22 @@ class VortexFormat(_message.Message):
     def __init__(self, options: _Optional[_Union[VortexOptions, _Mapping]] = ...) -> None: ...
 
 class VortexOptions(_message.Message):
-    __slots__ = ("footer_cache_size_mb", "segment_cache_size_mb", "footer_initial_read_size_bytes")
+    __slots__ = ("footer_cache_size_mb", "segment_cache_size_mb", "footer_initial_read_size_bytes", "scan_v2", "projection_pushdown", "predicate_pushdown", "scan_concurrency")
     FOOTER_CACHE_SIZE_MB_FIELD_NUMBER: _ClassVar[int]
     SEGMENT_CACHE_SIZE_MB_FIELD_NUMBER: _ClassVar[int]
     FOOTER_INITIAL_READ_SIZE_BYTES_FIELD_NUMBER: _ClassVar[int]
+    SCAN_V2_FIELD_NUMBER: _ClassVar[int]
+    PROJECTION_PUSHDOWN_FIELD_NUMBER: _ClassVar[int]
+    PREDICATE_PUSHDOWN_FIELD_NUMBER: _ClassVar[int]
+    SCAN_CONCURRENCY_FIELD_NUMBER: _ClassVar[int]
     footer_cache_size_mb: int
     segment_cache_size_mb: int
     footer_initial_read_size_bytes: int
-    def __init__(self, footer_cache_size_mb: _Optional[int] = ..., segment_cache_size_mb: _Optional[int] = ..., footer_initial_read_size_bytes: _Optional[int] = ...) -> None: ...
+    scan_v2: bool
+    projection_pushdown: bool
+    predicate_pushdown: bool
+    scan_concurrency: int
+    def __init__(self, footer_cache_size_mb: _Optional[int] = ..., segment_cache_size_mb: _Optional[int] = ..., footer_initial_read_size_bytes: _Optional[int] = ..., scan_v2: _Optional[bool] = ..., projection_pushdown: _Optional[bool] = ..., predicate_pushdown: _Optional[bool] = ..., scan_concurrency: _Optional[int] = ...) -> None: ...
 
 class PrimaryKeyConstraint(_message.Message):
     __slots__ = ("indices",)
@@ -771,7 +779,7 @@ class CsvWriterOptions(_message.Message):
     def __init__(self, compression: _Optional[_Union[CompressionTypeVariant, str]] = ..., delimiter: _Optional[str] = ..., has_header: _Optional[bool] = ..., date_format: _Optional[str] = ..., datetime_format: _Optional[str] = ..., timestamp_format: _Optional[str] = ..., time_format: _Optional[str] = ..., null_value: _Optional[str] = ..., quote: _Optional[str] = ..., escape: _Optional[str] = ..., double_quote: _Optional[bool] = ..., quote_style: _Optional[_Union[CsvQuoteStyle, str]] = ..., ignore_leading_whitespace: _Optional[bool] = ..., ignore_trailing_whitespace: _Optional[bool] = ..., compression_level: _Optional[int] = ..., timestamp_tz_format: _Optional[str] = ..., terminator: _Optional[bytes] = ...) -> None: ...
 
 class CsvOptions(_message.Message):
-    __slots__ = ("has_header", "delimiter", "quote", "escape", "compression", "schema_infer_max_rec", "date_format", "datetime_format", "timestamp_format", "timestamp_tz_format", "time_format", "null_value", "null_regex", "comment", "double_quote", "newlines_in_values", "terminator", "truncated_rows", "compression_level", "quote_style", "ignore_leading_whitespace", "ignore_trailing_whitespace")
+    __slots__ = ("has_header", "delimiter", "quote", "escape", "compression", "schema_infer_max_rec", "date_format", "datetime_format", "timestamp_format", "timestamp_tz_format", "time_format", "null_value", "null_regex", "comment", "double_quote", "newlines_in_values", "terminator", "truncated_rows", "compression_level", "quote_style", "ignore_leading_whitespace", "ignore_trailing_whitespace", "match_columns_by_header")
     HAS_HEADER_FIELD_NUMBER: _ClassVar[int]
     DELIMITER_FIELD_NUMBER: _ClassVar[int]
     QUOTE_FIELD_NUMBER: _ClassVar[int]
@@ -794,6 +802,7 @@ class CsvOptions(_message.Message):
     QUOTE_STYLE_FIELD_NUMBER: _ClassVar[int]
     IGNORE_LEADING_WHITESPACE_FIELD_NUMBER: _ClassVar[int]
     IGNORE_TRAILING_WHITESPACE_FIELD_NUMBER: _ClassVar[int]
+    MATCH_COLUMNS_BY_HEADER_FIELD_NUMBER: _ClassVar[int]
     has_header: bytes
     delimiter: bytes
     quote: bytes
@@ -816,7 +825,8 @@ class CsvOptions(_message.Message):
     quote_style: CsvQuoteStyle
     ignore_leading_whitespace: bytes
     ignore_trailing_whitespace: bytes
-    def __init__(self, has_header: _Optional[bytes] = ..., delimiter: _Optional[bytes] = ..., quote: _Optional[bytes] = ..., escape: _Optional[bytes] = ..., compression: _Optional[_Union[CompressionTypeVariant, str]] = ..., schema_infer_max_rec: _Optional[int] = ..., date_format: _Optional[str] = ..., datetime_format: _Optional[str] = ..., timestamp_format: _Optional[str] = ..., timestamp_tz_format: _Optional[str] = ..., time_format: _Optional[str] = ..., null_value: _Optional[str] = ..., null_regex: _Optional[str] = ..., comment: _Optional[bytes] = ..., double_quote: _Optional[bytes] = ..., newlines_in_values: _Optional[bytes] = ..., terminator: _Optional[bytes] = ..., truncated_rows: _Optional[bytes] = ..., compression_level: _Optional[int] = ..., quote_style: _Optional[_Union[CsvQuoteStyle, str]] = ..., ignore_leading_whitespace: _Optional[bytes] = ..., ignore_trailing_whitespace: _Optional[bytes] = ...) -> None: ...
+    match_columns_by_header: bytes
+    def __init__(self, has_header: _Optional[bytes] = ..., delimiter: _Optional[bytes] = ..., quote: _Optional[bytes] = ..., escape: _Optional[bytes] = ..., compression: _Optional[_Union[CompressionTypeVariant, str]] = ..., schema_infer_max_rec: _Optional[int] = ..., date_format: _Optional[str] = ..., datetime_format: _Optional[str] = ..., timestamp_format: _Optional[str] = ..., timestamp_tz_format: _Optional[str] = ..., time_format: _Optional[str] = ..., null_value: _Optional[str] = ..., null_regex: _Optional[str] = ..., comment: _Optional[bytes] = ..., double_quote: _Optional[bytes] = ..., newlines_in_values: _Optional[bytes] = ..., terminator: _Optional[bytes] = ..., truncated_rows: _Optional[bytes] = ..., compression_level: _Optional[int] = ..., quote_style: _Optional[_Union[CsvQuoteStyle, str]] = ..., ignore_leading_whitespace: _Optional[bytes] = ..., ignore_trailing_whitespace: _Optional[bytes] = ..., match_columns_by_header: _Optional[bytes] = ...) -> None: ...
 
 class JsonOptions(_message.Message):
     __slots__ = ("compression", "schema_infer_max_rec", "compression_level", "newline_delimited")
@@ -873,13 +883,14 @@ class ParquetColumnOptions(_message.Message):
     def __init__(self, bloom_filter_enabled: _Optional[bool] = ..., encoding: _Optional[str] = ..., dictionary_enabled: _Optional[bool] = ..., compression: _Optional[str] = ..., statistics_enabled: _Optional[str] = ..., bloom_filter_fpp: _Optional[float] = ..., bloom_filter_ndv: _Optional[int] = ...) -> None: ...
 
 class ParquetOptions(_message.Message):
-    __slots__ = ("enable_page_index", "pruning", "skip_metadata", "pushdown_filters", "reorder_filters", "force_filter_selections", "data_pagesize_limit", "write_batch_size", "writer_version", "allow_single_file_parallelism", "maximum_parallel_row_group_writers", "maximum_buffered_record_batches_per_stream", "bloom_filter_on_read", "bloom_filter_on_write", "schema_force_view_types", "binary_as_string", "skip_arrow_metadata", "write_row_group_number_distinct_values", "metadata_size_hint", "compression", "dictionary_enabled", "statistics_enabled", "column_index_truncate_length", "statistics_truncate_length", "encoding", "bloom_filter_fpp", "bloom_filter_ndv", "dictionary_page_size_limit", "data_page_row_count_limit", "max_row_group_size", "max_in_list_size", "row_group_range_assignment", "enable_rle_to_dictionary", "created_by", "coerce_int96", "max_predicate_cache_size", "max_row_group_bytes", "content_defined_chunking", "coerce_int96_tz")
+    __slots__ = ("enable_page_index", "pruning", "skip_metadata", "pushdown_filters", "reorder_filters", "force_filter_selections", "enable_exact_reverse_scan", "data_pagesize_limit", "write_batch_size", "writer_version", "allow_single_file_parallelism", "maximum_parallel_row_group_writers", "maximum_buffered_record_batches_per_stream", "bloom_filter_on_read", "bloom_filter_on_write", "schema_force_view_types", "binary_as_string", "skip_arrow_metadata", "write_row_group_number_distinct_values", "metadata_size_hint", "compression", "dictionary_enabled", "statistics_enabled", "column_index_truncate_length", "statistics_truncate_length", "encoding", "bloom_filter_fpp", "bloom_filter_ndv", "dictionary_page_size_limit", "data_page_row_count_limit", "max_row_group_size", "max_in_list_size", "row_group_range_assignment", "enable_rle_to_dictionary", "created_by", "coerce_int96", "max_predicate_cache_size", "max_row_group_bytes", "content_defined_chunking", "coerce_int96_tz")
     ENABLE_PAGE_INDEX_FIELD_NUMBER: _ClassVar[int]
     PRUNING_FIELD_NUMBER: _ClassVar[int]
     SKIP_METADATA_FIELD_NUMBER: _ClassVar[int]
     PUSHDOWN_FILTERS_FIELD_NUMBER: _ClassVar[int]
     REORDER_FILTERS_FIELD_NUMBER: _ClassVar[int]
     FORCE_FILTER_SELECTIONS_FIELD_NUMBER: _ClassVar[int]
+    ENABLE_EXACT_REVERSE_SCAN_FIELD_NUMBER: _ClassVar[int]
     DATA_PAGESIZE_LIMIT_FIELD_NUMBER: _ClassVar[int]
     WRITE_BATCH_SIZE_FIELD_NUMBER: _ClassVar[int]
     WRITER_VERSION_FIELD_NUMBER: _ClassVar[int]
@@ -919,6 +930,7 @@ class ParquetOptions(_message.Message):
     pushdown_filters: bool
     reorder_filters: bool
     force_filter_selections: bool
+    enable_exact_reverse_scan: bool
     data_pagesize_limit: int
     write_batch_size: int
     writer_version: str
@@ -952,7 +964,7 @@ class ParquetOptions(_message.Message):
     max_row_group_bytes: int
     content_defined_chunking: ParquetCdcOptions
     coerce_int96_tz: str
-    def __init__(self, enable_page_index: _Optional[bool] = ..., pruning: _Optional[bool] = ..., skip_metadata: _Optional[bool] = ..., pushdown_filters: _Optional[bool] = ..., reorder_filters: _Optional[bool] = ..., force_filter_selections: _Optional[bool] = ..., data_pagesize_limit: _Optional[int] = ..., write_batch_size: _Optional[int] = ..., writer_version: _Optional[str] = ..., allow_single_file_parallelism: _Optional[bool] = ..., maximum_parallel_row_group_writers: _Optional[int] = ..., maximum_buffered_record_batches_per_stream: _Optional[int] = ..., bloom_filter_on_read: _Optional[bool] = ..., bloom_filter_on_write: _Optional[bool] = ..., schema_force_view_types: _Optional[bool] = ..., binary_as_string: _Optional[bool] = ..., skip_arrow_metadata: _Optional[bool] = ..., write_row_group_number_distinct_values: _Optional[bool] = ..., metadata_size_hint: _Optional[int] = ..., compression: _Optional[str] = ..., dictionary_enabled: _Optional[bool] = ..., statistics_enabled: _Optional[str] = ..., column_index_truncate_length: _Optional[int] = ..., statistics_truncate_length: _Optional[int] = ..., encoding: _Optional[str] = ..., bloom_filter_fpp: _Optional[float] = ..., bloom_filter_ndv: _Optional[int] = ..., dictionary_page_size_limit: _Optional[int] = ..., data_page_row_count_limit: _Optional[int] = ..., max_row_group_size: _Optional[int] = ..., max_in_list_size: _Optional[int] = ..., row_group_range_assignment: _Optional[str] = ..., enable_rle_to_dictionary: _Optional[bool] = ..., created_by: _Optional[str] = ..., coerce_int96: _Optional[str] = ..., max_predicate_cache_size: _Optional[int] = ..., max_row_group_bytes: _Optional[int] = ..., content_defined_chunking: _Optional[_Union[ParquetCdcOptions, _Mapping]] = ..., coerce_int96_tz: _Optional[str] = ...) -> None: ...
+    def __init__(self, enable_page_index: _Optional[bool] = ..., pruning: _Optional[bool] = ..., skip_metadata: _Optional[bool] = ..., pushdown_filters: _Optional[bool] = ..., reorder_filters: _Optional[bool] = ..., force_filter_selections: _Optional[bool] = ..., enable_exact_reverse_scan: _Optional[bool] = ..., data_pagesize_limit: _Optional[int] = ..., write_batch_size: _Optional[int] = ..., writer_version: _Optional[str] = ..., allow_single_file_parallelism: _Optional[bool] = ..., maximum_parallel_row_group_writers: _Optional[int] = ..., maximum_buffered_record_batches_per_stream: _Optional[int] = ..., bloom_filter_on_read: _Optional[bool] = ..., bloom_filter_on_write: _Optional[bool] = ..., schema_force_view_types: _Optional[bool] = ..., binary_as_string: _Optional[bool] = ..., skip_arrow_metadata: _Optional[bool] = ..., write_row_group_number_distinct_values: _Optional[bool] = ..., metadata_size_hint: _Optional[int] = ..., compression: _Optional[str] = ..., dictionary_enabled: _Optional[bool] = ..., statistics_enabled: _Optional[str] = ..., column_index_truncate_length: _Optional[int] = ..., statistics_truncate_length: _Optional[int] = ..., encoding: _Optional[str] = ..., bloom_filter_fpp: _Optional[float] = ..., bloom_filter_ndv: _Optional[int] = ..., dictionary_page_size_limit: _Optional[int] = ..., data_page_row_count_limit: _Optional[int] = ..., max_row_group_size: _Optional[int] = ..., max_in_list_size: _Optional[int] = ..., row_group_range_assignment: _Optional[str] = ..., enable_rle_to_dictionary: _Optional[bool] = ..., created_by: _Optional[str] = ..., coerce_int96: _Optional[str] = ..., max_predicate_cache_size: _Optional[int] = ..., max_row_group_bytes: _Optional[int] = ..., content_defined_chunking: _Optional[_Union[ParquetCdcOptions, _Mapping]] = ..., coerce_int96_tz: _Optional[str] = ...) -> None: ...
 
 class ParquetCdcOptions(_message.Message):
     __slots__ = ("enabled", "min_chunk_size", "max_chunk_size", "norm_level")

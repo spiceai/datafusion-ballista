@@ -110,6 +110,8 @@ message ListingTableScanNode {
   optional uint64 fetch = 17;
   // Optional number of rows to skip.
   optional uint64 skip = 18;
+  // As in `FileScanExecConf`.
+  optional ObjectVersionType object_versioning_type = 1001;
 }
 
 message ViewTableScanNode {
@@ -1193,6 +1195,9 @@ message PhysicalWindowExprNode {
   optional bytes fun_definition = 9;
   bool ignore_nulls = 11;
   bool distinct = 12;
+  PhysicalExprNode filter = 13;
+  bool is_reversed = 14;
+  repeated PhysicalSortExprNode ordering_req = 15;
 }
 
 message PhysicalIsNull {
@@ -1382,6 +1387,14 @@ message FileScanExecConf {
   // Whether file processing order must be preserved. Absent payloads retain the
   // legacy behavior of deriving this from output_ordering.
   optional bool preserve_order = 17;
+  // Which identity a read pins its object to. Absent means unpinned.
+  // Fork-only field, numbered well away from upstream's.
+  optional ObjectVersionType object_versioning_type = 1000;
+}
+
+enum ObjectVersionType {
+  OBJECT_VERSION_TYPE_E_TAG = 0;
+  OBJECT_VERSION_TYPE_VERSION = 1;
 }
 
 message ParquetScanExecNode {
@@ -1400,6 +1413,10 @@ message ParquetScanExecNode {
 
   // Source-specific footer prefetch size. Absent means no hint.
   optional uint64 metadata_size_hint = 7;
+
+  // Reverse the rows within each row group too, making a reversed scan
+  // exactly ordered. Only meaningful with `reverse_row_groups`.
+  bool reverse_rows = 8;
 }
 
 message CsvScanExecNode {
@@ -1417,6 +1434,7 @@ message CsvScanExecNode {
   bool truncate_rows = 8;
   // Custom one-byte line terminator. Absent means the default newline terminator.
   optional bytes terminator = 9;
+  bool match_columns_by_header = 10;
 }
 
 message JsonScanExecNode {
@@ -1751,6 +1769,10 @@ message PartitionedFile {
   FileRange range = 5;
   datafusion_common.Statistics statistics = 6;
   datafusion_common.Schema arrow_schema = 7;
+  // Object identity a pinned read asks the store for.
+  // Fork-only fields, numbered well away from upstream's.
+  optional string e_tag = 1000;
+  optional string version = 1001;
 }
 
 message FileRange {
