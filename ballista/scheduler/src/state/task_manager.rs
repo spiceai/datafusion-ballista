@@ -15,32 +15,45 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::cluster::{ExecutorSlot, JobState, JobStateEventStream};
+use crate::cache::CACHE_DATA_LOST;
+use crate::cluster::{BoundTask, ExecutorSlot, JobState, JobStateEventStream};
 use crate::config::SchedulerConfig;
+use crate::physical_optimizer::file_group_balance::BalanceAndPruneFileGroups;
 use crate::planner::DefaultDistributedPlanner;
-use crate::scheduler_server::event::SubmitPlan;
+use crate::scheduler_server::event::{QueryStageSchedulerEvent, SubmitPlan};
 use crate::state::aqe::AdaptiveExecutionGraph;
+use crate::state::aqe::SchedulerExtensions;
+use crate::state::aqe::adaptive_rules::AdaptiveRules;
 use crate::state::distributed_explain::handle_explain_plan;
 use crate::state::execution_graph::{
     ExecutionGraphBox, RunningTaskInfo, StaticExecutionGraph, TaskDescription,
     TaskStatusUpdateResult,
 };
+use crate::state::execution_stage::ExecutionStage;
 use crate::state::executor_manager::ExecutorManager;
+use crate::state::holds_vcores;
+use crate::state::pipelined_graph::PipelinedExecutionGraph;
+use crate::state::pipelined_join_selection::{
+    PipelinedJoinSelection, create_pipelined_physical_plan,
+};
 use crate::state::task_builder::restrict_plan_to_partitions;
 use ballista_core::error::BallistaError;
 use ballista_core::error::Result;
 use ballista_core::execution_plans::compute_global_output_partition_ids;
+use ballista_core::execution_plans::plan_algebra::PartitionSliceableResolver;
 use ballista_core::extension::{SessionConfigExt, SessionConfigHelperExt};
 use ballista_core::serde::BallistaCodec;
 use ballista_core::serde::protobuf::{
     JobStatus, MultiTaskDefinition, TaskDefinition, TaskId, TaskStatus, job_status,
+    task_status,
 };
-use ballista_core::serde::scheduler::ExecutorMetadata;
+use ballista_core::serde::scheduler::{ExecutorMetadata, PartitionLocation, TaskKey};
 use ballista_core::{JobId, JobStatusSubscriber};
 use dashmap::DashMap;
 use datafusion::execution::config::SessionConfig;
 use datafusion::execution::context::SessionContext;
 use datafusion::logical_expr::LogicalPlan;
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_proto::logical_plan::AsLogicalPlan;
 use datafusion_proto::physical_plan::AsExecutionPlan;
@@ -141,12 +154,22 @@ pub struct TaskManager<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan>
     scheduler_id: String,
     /// Cache for active jobs curated by this scheduler.
     active_job_cache: ActiveJobCache,
+    /// Push-scheduled reservations outlive stage retirement and job eviction.
+    /// Only outstanding tasks are retained, without their plans or graphs.
+    /// Entries are consumed by terminal reports, launch rejection or job
+    /// cancellation, and discarded when the owning executor is lost.
+    outstanding_task_reservations: Arc<DashMap<(String, TaskKey, usize), u32>>,
     /// Task launcher implementation.
     launcher: Arc<dyn TaskLauncher>,
     /// Maximum number of failure attempts for task-level retry before the task is considered failed
     task_max_failures: usize,
     /// Maximum number of failure attempts for stage-level retry before the stage is considered failed.
     stage_max_failures: usize,
+    /// Resolver for nodes Ballista does not know. See
+    /// [`SchedulerConfig::partition_sliceable_resolver`].
+    partition_sliceable_resolver: Option<Arc<dyn PartitionSliceableResolver>>,
+    /// See [`SchedulerConfig::adaptive_rules`].
+    adaptive_rules: Option<Arc<dyn AdaptiveRules>>,
 }
 
 /// Contains the execution graph and cached data to improve performance
@@ -169,6 +192,18 @@ impl JobInfoCache {
             status,
         }
     }
+}
+
+/// What losing an executor requires of the jobs that were using it.
+#[derive(Debug, Default)]
+pub struct ExecutorLostOutcome {
+    /// Running tasks to cancel, from stages rolled back for re-execution.
+    pub tasks_to_cancel: Vec<RunningTaskInfo>,
+    /// Jobs that must fail, with the reason and when they were queued.
+    pub failed_jobs: Vec<(JobId, String, u64)>,
+    /// Jobs whose stages wait for `DataFrame::cache()` data lost with the
+    /// executor to be rebuilt, with the external stage ids of the lost reads.
+    pub lost_inputs: Vec<(JobId, Vec<usize>)>,
 }
 
 /// Tracks stage state changes during task status updates.
@@ -198,18 +233,16 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
         scheduler_endpoint: String,
         config: Arc<SchedulerConfig>,
     ) -> Self {
-        Self {
+        Self::with_launcher(
             state,
             codec,
-            scheduler_id: scheduler_id.clone(),
-            active_job_cache: Arc::new(DashMap::new()),
-            launcher: Arc::new(DefaultTaskLauncher::new(scheduler_endpoint)),
-            task_max_failures: config.task_max_failures,
-            stage_max_failures: config.stage_max_failures,
-        }
+            scheduler_id,
+            Arc::new(DefaultTaskLauncher::new(scheduler_endpoint)),
+            config,
+        )
     }
 
-    #[allow(dead_code)]
+    /// Creates a new `TaskManager` that launches its tasks with `launcher`.
     pub(crate) fn with_launcher(
         state: Arc<dyn JobState>,
         codec: BallistaCodec<T, U>,
@@ -222,9 +255,12 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
             codec,
             scheduler_id,
             active_job_cache: Arc::new(DashMap::new()),
+            outstanding_task_reservations: Arc::new(DashMap::new()),
             launcher,
             task_max_failures: config.task_max_failures,
             stage_max_failures: config.stage_max_failures,
+            partition_sliceable_resolver: config.partition_sliceable_resolver.clone(),
+            adaptive_rules: config.adaptive_rules.clone(),
         }
     }
 
@@ -319,8 +355,68 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
         let mut planner = DefaultDistributedPlanner::new();
         let session_state = ctx.state();
         let session_config = session_state.config();
+        let pipelined = session_config.ballista_execution_mode()?
+            == ballista_core::config::ExecutionMode::Pipelined;
+
+        // Semi join reduction needs the size of each candidate dimension, so it
+        // runs here, before planning, rather than as an optimizer rule.
+        let reduced_plan;
+        let plan = match plan {
+            SubmitPlan::Logical(logical_plan) => {
+                reduced_plan = SubmitPlan::Logical(
+                    ballista_core::optimizer::apply_semi_join_reduction(
+                        &session_state,
+                        logical_plan,
+                    )
+                    .await?,
+                );
+                &reduced_plan
+            }
+            SubmitPlan::Physical(_) => plan,
+        };
 
         let mut graph = match plan {
+            // A pipelined job plans with the static planner whatever the AQE
+            // setting: AQE plans a stage only once the stages it reads have
+            // finished, and a pipelined job runs them all at once.
+            SubmitPlan::Logical(logical_plan) if pipelined => {
+                debug!("Using the static query planner for pipelined job planning");
+                let session_config = Arc::new(ctx.copied_config());
+                let physical_plan =
+                    create_pipelined_physical_plan(&ctx.state(), logical_plan).await?;
+                let physical_plan = BalanceAndPruneFileGroups::new()
+                    .optimize(physical_plan, session_config.options())?;
+                let physical_plan =
+                    handle_explain_plan(job_id, &ctx, logical_plan, physical_plan)
+                        .await?;
+                Box::new(PipelinedExecutionGraph::new(
+                    &self.scheduler_id,
+                    job_id,
+                    job_name,
+                    &ctx.session_id(),
+                    physical_plan,
+                    queued_at,
+                    session_config,
+                    &mut planner,
+                    Some(logical_plan.display_indent().to_string()),
+                )?) as ExecutionGraphBox
+            }
+            SubmitPlan::Physical(physical_plan) if pipelined => {
+                let session_config = Arc::new(ctx.copied_config());
+                let physical_plan = PipelinedJoinSelection::new()
+                    .optimize(physical_plan.clone(), session_config.options())?;
+                Box::new(PipelinedExecutionGraph::new(
+                    &self.scheduler_id,
+                    job_id,
+                    job_name,
+                    &ctx.session_id(),
+                    physical_plan,
+                    queued_at,
+                    session_config,
+                    &mut planner,
+                    None,
+                )?) as ExecutionGraphBox
+            }
             SubmitPlan::Logical(logical_plan) => {
                 if session_config.ballista_adaptive_query_planner_enabled() {
                     debug!("Using adaptive query planner (AQE) for job planning");
@@ -332,6 +428,7 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
                             &ctx,
                             logical_plan,
                             queued_at,
+                            self.scheduler_extensions(),
                         )
                         .await?,
                     ) as ExecutionGraphBox
@@ -341,6 +438,8 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
 
                     let physical_plan =
                         ctx.state().create_physical_plan(logical_plan).await?;
+                    let physical_plan = BalanceAndPruneFileGroups::new()
+                        .optimize(physical_plan, session_config.options())?;
                     let physical_plan =
                         handle_explain_plan(job_id, &ctx, logical_plan, physical_plan)
                             .await?;
@@ -359,23 +458,35 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
                 }
             }
             SubmitPlan::Physical(physical_plan) => {
-                // AQE plans from the logical plan, so an already-built
-                // physical plan always uses the static planner, including when
-                // AQE is on (the default).
-                debug!("Using static query planner for physical-plan job submission");
-                let session_config = Arc::new(ctx.copied_config());
+                if session_config.ballista_adaptive_query_planner_enabled() {
+                    debug!(
+                        "Using adaptive query planner (AQE) for physical-plan job submission"
+                    );
+                    Box::new(AdaptiveExecutionGraph::try_new_from_physical(
+                        &self.scheduler_id,
+                        job_id,
+                        job_name,
+                        &ctx,
+                        physical_plan.clone(),
+                        queued_at,
+                        self.scheduler_extensions(),
+                    )?) as ExecutionGraphBox
+                } else {
+                    debug!("Using static query planner for physical-plan job submission");
+                    let session_config = Arc::new(ctx.copied_config());
 
-                Box::new(StaticExecutionGraph::new(
-                    &self.scheduler_id,
-                    job_id,
-                    job_name,
-                    &ctx.session_id(),
-                    physical_plan.clone(),
-                    queued_at,
-                    session_config,
-                    &mut planner,
-                    None,
-                )?) as ExecutionGraphBox
+                    Box::new(StaticExecutionGraph::new(
+                        &self.scheduler_id,
+                        job_id,
+                        job_name,
+                        &ctx.session_id(),
+                        physical_plan.clone(),
+                        queued_at,
+                        session_config,
+                        &mut planner,
+                        None,
+                    )?) as ExecutionGraphBox
+                }
             }
         };
         let string_plan =
@@ -393,6 +504,14 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
             .insert(job_id.to_owned(), JobInfoCache::new(graph));
 
         Ok(())
+    }
+
+    /// What this scheduler adds to planning a job adaptively.
+    fn scheduler_extensions(&self) -> SchedulerExtensions {
+        SchedulerExtensions {
+            physical_codec: self.codec.physical_extension_codec_arc(),
+            adaptive_rules: self.adaptive_rules.clone(),
+        }
     }
 
     /// Submit a logical plan for distributed execution.
@@ -417,9 +536,10 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
         .await
     }
 
-    /// Submit an already-built physical plan for distributed execution. The physical
-    /// plan is planned with the static distributed planner; adaptive query planning
-    /// (AQE) is not available for this path.
+    /// Submit an already-built physical plan for distributed execution. The plan
+    /// goes through adaptive query planning (AQE) when
+    /// `ballista.planner.adaptive.enabled` is set, and through the static
+    /// distributed planner otherwise, like a logical submission.
     #[allow(clippy::too_many_arguments)]
     pub async fn submit_physical_plan(
         &self,
@@ -578,37 +698,110 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
         Ok(graph.session_config())
     }
 
-    /// Sum the vcores consumed by the given task statuses at their original
-    /// bind time. Used to refund the executor's vcore budget when tasks
-    /// complete: refunding `statuses.len()` (one per task) would drop
-    /// leftover vcores forever, because `bind_one` consumes `slice.len()`
-    /// vcores per task under the multi-partition-task model.
-    ///
-    /// Statuses whose (job, stage, task_id) can no longer be resolved
-    /// (e.g. the job's graph has been evicted) contribute 0.
-    pub(crate) async fn sum_vcores_for_statuses(&self, statuses: &[TaskStatus]) -> u32 {
-        let mut statuses_by_job: HashMap<String, Vec<&TaskStatus>> = HashMap::new();
-        for status in statuses {
-            statuses_by_job
-                .entry(status.job_id.clone())
-                .or_default()
-                .push(status);
+    /// Record the exact bind-time budget before dispatching any push tasks.
+    /// Stage attempts are part of the identity because a rollback can reuse
+    /// task ids. The executor is part of the identity so a stale report cannot
+    /// release another executor's reservation.
+    pub(crate) fn record_task_reservations(&self, tasks: &[BoundTask]) {
+        for (executor_id, task) in tasks.iter().filter(|(_, t)| holds_vcores(t)) {
+            self.outstanding_task_reservations
+                .entry((
+                    executor_id.clone(),
+                    task.key.clone(),
+                    task.stage_attempt_num,
+                ))
+                .or_insert(task.vcores_consumed);
         }
-        let mut total_vcores: u32 = 0;
-        for (job_id, job_statuses) in statuses_by_job {
-            let Some(graph_arc) = self.get_active_execution_graph(&job_id.into()) else {
+    }
+
+    /// Consume reservations for terminal task reports exactly once, including
+    /// reports received after the entire job graph has been evicted.
+    pub(crate) fn take_vcores_for_statuses(
+        &self,
+        executor_id: &str,
+        statuses: &[TaskStatus],
+    ) -> u32 {
+        statuses
+            .iter()
+            .filter(|status| {
+                matches!(
+                    status.status,
+                    Some(
+                        task_status::Status::Successful(_)
+                            | task_status::Status::Failed(_)
+                    )
+                )
+            })
+            .filter_map(|status| {
+                self.outstanding_task_reservations.remove(&(
+                    executor_id.to_owned(),
+                    TaskKey {
+                        job_id: status.job_id.clone().into(),
+                        stage_id: status.stage_id as usize,
+                        task_id: status.task_id as usize,
+                    },
+                    status.stage_attempt_num as usize,
+                ))
+            })
+            .map(|(_, vcores)| vcores)
+            .sum()
+    }
+
+    /// Release a batch that could not be launched. Using the same ledger as
+    /// terminal reports prevents rejection/cancellation races from refunding
+    /// a reservation twice, and refunds multi-vcore tasks at their full weight.
+    pub(crate) fn take_task_reservations(
+        &self,
+        executor_id: &str,
+        tasks: &[TaskDescription],
+    ) -> u32 {
+        tasks
+            .iter()
+            .filter_map(|task| {
+                self.outstanding_task_reservations.remove(&(
+                    executor_id.to_owned(),
+                    task.key.clone(),
+                    task.stage_attempt_num,
+                ))
+            })
+            .map(|(_, vcores)| vcores)
+            .sum()
+    }
+
+    /// Return bound-but-never-launched tasks to pending in their job graphs.
+    ///
+    /// Complements [`Self::take_task_reservations`]: after a metadata miss
+    /// the vcore budget is refunded, but the tasks themselves were already
+    /// recorded as `Running` at bind time. Without this reset they stay
+    /// stranded until the executor is lost (#2691).
+    pub(crate) async fn reset_unlaunched_tasks(
+        &self,
+        executor_id: &str,
+        tasks: &[TaskDescription],
+    ) -> usize {
+        let mut by_job: HashMap<JobId, Vec<&TaskDescription>> = HashMap::new();
+        for task in tasks {
+            by_job
+                .entry(task.key.job_id.clone())
+                .or_default()
+                .push(task);
+        }
+        let mut reset = 0;
+        for (job_id, job_tasks) in by_job {
+            let Some(graph) = self.get_active_execution_graph(&job_id) else {
+                warn!(
+                    "Fail to find job {job_id} in the active cache while resetting unlaunched tasks"
+                );
                 continue;
             };
-            let graph = graph_arc.read().await;
-            for status in job_statuses {
-                if let Some(vcores) =
-                    graph.task_vcores(status.stage_id as usize, status.task_id as usize)
-                {
-                    total_vcores += vcores;
+            let mut graph = graph.write().await;
+            for task in job_tasks {
+                if graph.reset_unlaunched_task(task, executor_id) {
+                    reset += 1;
                 }
             }
         }
-        total_vcores
+        reset
     }
 
     /// Update given task statuses in the respective job and return a `TaskStatusUpdateResult`
@@ -638,12 +831,23 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
                 self.get_active_execution_graph(&job_id)
             {
                 let mut graph = cached.write().await;
-                graph.update_task_status(
+                // A failure updating one job must not abort the batch and
+                // drop the remaining jobs' task updates. Log the failure and
+                // continue with the next job.
+                match graph.update_task_status(
                     executor,
                     statuses,
                     self.task_max_failures,
                     self.stage_max_failures,
-                )?
+                ) {
+                    Ok(events) => events,
+                    Err(error) => {
+                        warn!(
+                            "Failed to update task statuses for job {job_id}, skipping its updates: {error}"
+                        );
+                        vec![]
+                    }
+                }
             } else {
                 // TODO Deal with curator changed case
                 error!(
@@ -706,21 +910,45 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
     /// Move a job from Active to Success and return the ids of its intermediate
     /// (non-final) stages so their shuffle data can be reclaimed immediately.
     /// Returns an empty vec if the job is not found or not successful.
-    pub(crate) async fn succeed_job(&self, job_id: &JobId) -> Result<Vec<u32>> {
+    ///
+    /// Vcores the job held for its whole life (a pipelined job's reservation)
+    /// are handed to `release_reservation` before the terminal state is
+    /// persisted, as in [`Self::abort_job`], so a failed save cannot strand
+    /// them.
+    pub(crate) async fn succeed_job<F, Fut>(
+        &self,
+        job_id: &JobId,
+        release_reservation: F,
+    ) -> Result<Vec<u32>>
+    where
+        F: FnOnce(Vec<ExecutorSlot>) -> Fut,
+        Fut: Future<Output = Result<()>>,
+    {
         debug!("Moving job {job_id} from Active to Success");
 
         if let Some(graph) = self.get_active_execution_graph(job_id) {
-            let (snapshot, intermediate_stage_ids) = {
-                let graph = graph.read().await;
+            let (snapshot, intermediate_stage_ids, reservation) = {
+                let mut graph = graph.write().await;
                 if !graph.is_successful() {
                     error!("Job {job_id} has not finished and cannot be completed");
                     return Ok(vec![]);
                 }
+                let reservation = graph
+                    .as_pipelined_mut()
+                    .map(|graph| graph.take_reservation())
+                    .unwrap_or_default();
 
-                (graph.cloned(), graph.intermediate_stage_ids())
+                (graph.cloned(), graph.intermediate_stage_ids(), reservation)
             };
 
-            self.persist_terminal_and_evict(job_id, &snapshot).await?;
+            let release_result = if reservation.is_empty() {
+                Ok(())
+            } else {
+                release_reservation(reservation).await
+            };
+            let persist_result = self.persist_terminal_and_evict(job_id, &snapshot).await;
+            persist_result?;
+            release_result?;
             Ok(intermediate_stage_ids)
         } else {
             warn!("Fail to find job {job_id} in the cache");
@@ -750,27 +978,46 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
             return Ok(0);
         };
 
-        let (running_tasks, pending_tasks, snapshot) = {
+        let (running_tasks, pending_tasks, snapshot, reservation) = {
             let mut guard = graph.write().await;
             let pending_tasks = guard.available_tasks();
             let running_tasks = guard.abort_running(failure_reason);
+            // A pipelined job holds its vcores for its whole life rather than
+            // per task, so they are released here instead of below.
+            let reservation = guard
+                .as_pipelined_mut()
+                .map(|graph| graph.take_reservation())
+                .unwrap_or_default();
             let snapshot = guard.cloned();
             if let Some(mut job_info) = self.active_job_cache.get_mut(job_id) {
                 job_info.status = snapshot.status().status.clone();
             }
-            (running_tasks, pending_tasks, snapshot)
+            (running_tasks, pending_tasks, snapshot, reservation)
         };
 
-        // The vcores those tasks hold on their executors. Their terminal
-        // status arrives after the job has left the active cache, so the
-        // `TaskUpdating` refund never sees them (#2418). They are refunded
-        // as soon as the cancel is sent, so an executor can be briefly
-        // oversubscribed while the cancelled tasks wind down.
+        // Preserve the existing eager cancellation refund, but consume the
+        // same reservations as terminal reports. A late completion must not
+        // refund them again. Retired tasks are not in `running_tasks` and keep
+        // their reservations until they finish or their executor is lost.
         let mut freed: HashMap<String, u32> = HashMap::new();
         for task in &running_tasks {
-            if let Some(vcores) = snapshot.task_vcores(task.stage_id, task.task_id) {
+            if let Some(ExecutionStage::Failed(stage)) =
+                snapshot.stages().get(&task.stage_id)
+                && let Some((_, vcores)) = self.outstanding_task_reservations.remove(&(
+                    task.executor_id.clone(),
+                    TaskKey {
+                        job_id: task.job_id.clone(),
+                        stage_id: task.stage_id,
+                        task_id: task.task_id,
+                    },
+                    stage.stage_attempt_num,
+                ))
+            {
                 *freed.entry(task.executor_id.clone()).or_default() += vcores;
             }
+        }
+        for (executor_id, vcores) in reservation {
+            *freed.entry(executor_id).or_default() += vcores;
         }
         let freed_slots: Vec<ExecutorSlot> = freed.into_iter().collect();
 
@@ -863,30 +1110,100 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
 
     /// Handles executor loss by resetting affected tasks and stages.
     ///
-    /// Returns a list of running tasks that need to be cancelled.
-    pub async fn executor_lost(&self, executor_id: &str) -> Result<Vec<RunningTaskInfo>> {
-        // Collect all the running task need to cancel when there are running stages rolled back.
-        let mut running_tasks_to_cancel: Vec<RunningTaskInfo> = vec![];
+    /// Returns the running tasks that need to be cancelled, the jobs that
+    /// cannot survive the loss and must fail, with the reason, and the jobs
+    /// whose stages now wait for `DataFrame::cache()` data to be rebuilt. A
+    /// pipelined job must fail: its tasks stream to each other, so there is
+    /// nothing to roll back to. So must a job that lost cache data and whose
+    /// graph cannot resume after it is rebuilt. A job whose rollback itself
+    /// fails is failed too: its graph is half-reset and can no longer make
+    /// progress, and the remaining jobs still need their tasks back.
+    pub async fn executor_lost(&self, executor_id: &str) -> Result<ExecutorLostOutcome> {
+        // Its capacity has been removed, so there is nothing left to refund.
+        // Do this even for evicted jobs and before a graph reset can fail.
+        self.outstanding_task_reservations
+            .retain(|(executor, _, _), _| executor != executor_id);
+        let mut outcome = ExecutorLostOutcome::default();
 
         // Collect the graph handles first: awaiting each graph's (unbounded)
         // write lock while holding the DashMap shard guard blocks every other
         // task touching that shard on its OS worker thread, which can exhaust
         // the runtime's workers and freeze the whole scheduler.
-        let graphs: Vec<Arc<RwLock<ExecutionGraphBox>>> = self
+        let graphs: Vec<(JobId, Arc<RwLock<ExecutionGraphBox>>)> = self
             .active_job_cache
             .iter()
-            .map(|entry| entry.value().execution_graph.clone())
+            .map(|entry| (entry.key().clone(), entry.value().execution_graph.clone()))
             .collect();
 
-        for graph in graphs {
+        for (job_id, graph) in graphs {
             let mut graph = graph.write().await;
-            let reset = graph.reset_stages_on_lost_executor(executor_id)?;
-            if !reset.0.is_empty() {
-                running_tasks_to_cancel.extend(reset.1);
-            }
+            // Called for every pipelined job, so each drops the lost
+            // executor's share of its reservation.
+            let lost_pipelined = graph
+                .as_pipelined_mut()
+                .map(|pipelined| pipelined.lost_executor(executor_id));
+            let reason = if !graph.recovers_external_inputs()
+                && graph.reads_external_data_on(executor_id)
+            {
+                format!(
+                    "Job {job_id} {CACHE_DATA_LOST} on executor {executor_id}; retry the query"
+                )
+            } else if let Some(Some(reason)) = lost_pipelined {
+                reason
+            } else {
+                // The reset drops the executor's cache locations like any
+                // other, and rolls back the stages reading them. A pipelined
+                // job the loss leaves intact drops them only until it is
+                // placed, and rolls nothing back.
+                let waiting_before = graph.waiting_external_inputs();
+                match graph.reset_stages_on_lost_executor(executor_id) {
+                    Ok(reset) => {
+                        if !reset.0.is_empty() {
+                            outcome.tasks_to_cancel.extend(reset.1);
+                        }
+                        let inputs: Vec<usize> = graph
+                            .waiting_external_inputs()
+                            .into_iter()
+                            .filter(|input| !waiting_before.contains(input))
+                            .collect();
+                        if !inputs.is_empty() {
+                            outcome.lost_inputs.push((job_id.clone(), inputs));
+                        }
+                        continue;
+                    }
+                    // A failed rollback leaves the graph half-reset and it can
+                    // never make progress again, so fail the job rather than
+                    // hang it — and keep recovering the remaining jobs.
+                    Err(e) => format!(
+                        "Job {job_id} failed to roll back after the loss of \
+                         executor {executor_id}: {e}"
+                    ),
+                }
+            };
+            let queued_at = match &graph.status().status {
+                Some(job_status::Status::Running(running)) => running.queued_at,
+                _ => 0,
+            };
+            outcome
+                .failed_jobs
+                .push((job_id.clone(), reason, queued_at));
         }
 
-        Ok(running_tasks_to_cancel)
+        Ok(outcome)
+    }
+
+    /// Provides `job_id`'s lost external input `input` again, at `locations`,
+    /// and returns the events to post. Nothing to do if the job has ended.
+    pub(crate) async fn resolve_external_input(
+        &self,
+        job_id: &JobId,
+        input: usize,
+        locations: Vec<Vec<PartitionLocation>>,
+    ) -> Result<Vec<QueryStageSchedulerEvent>> {
+        match self.get_active_execution_graph(job_id) {
+            Some(graph) => graph.write().await.resolve_external_input(input, locations),
+            None => Ok(vec![]),
+        }
     }
 
     /// Retrieves the number of available tasks for the given job.
@@ -908,6 +1225,8 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
     /// ShuffleReader partitions) to this task's assigned slice, then encoded
     /// fresh. No shared-plan cache — each task gets its own bytes because
     /// each task's plan is different.
+    ///
+    /// Fails if the plan holds a leaf that cannot be restricted to the slice.
     #[allow(dead_code)]
     pub fn prepare_task_definition(
         &self,
@@ -922,6 +1241,7 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
             let restricted = restrict_plan_to_partitions(
                 task.plan.clone(),
                 &task.global_input_partition_ids,
+                self.partition_sliceable_resolver.as_deref(),
             )?;
             let mut plan_buf: Vec<u8> = vec![];
             let plan_proto = PhysicalPlanNode::try_from_physical_plan(
@@ -962,40 +1282,40 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
 
     /// Launch the given tasks on the specified executor.
     ///
-    /// Returns the jobs that cannot run: those the executor rejected, and
-    /// those whose task definitions could not be prepared here. Tasks of the
-    /// latter were never sent anywhere and will never report a status, so the
-    /// caller has to fail the job and refund the tasks' slots, exactly as for a
-    /// rejection. `Err` is only for the launch RPC itself failing, which says
-    /// the executor is sick, not the plan.
+    /// Returns the jobs that cannot run: those whose task definitions could not
+    /// be prepared here, each with the preparation error, and those the
+    /// executor rejected. Tasks of the former were never sent anywhere and will
+    /// never report a status, so the caller has to fail the job and refund the
+    /// tasks' slots, exactly as for a rejection. `Err` is only for the launch
+    /// RPC itself failing, which says the executor is sick, not the plan.
     pub(crate) async fn launch_multi_task(
         &self,
         executor: &ExecutorMetadata,
         tasks: Vec<Vec<TaskDescription>>,
         executor_manager: &ExecutorManager,
-    ) -> Result<HashSet<JobId>> {
+    ) -> Result<(HashMap<JobId, String>, HashSet<JobId>)> {
         let mut multi_tasks = vec![];
-        let mut failed_jobs = HashSet::new();
+        let mut unprepared_jobs = HashMap::new();
         for stage_tasks in tasks {
             let job_id = stage_tasks.first().map(|task| task.key.job_id.clone());
             match self.prepare_multi_task_definition(stage_tasks) {
                 Ok(stage_tasks) => multi_tasks.extend(stage_tasks),
                 Err(e) => {
                     error!("Fail to prepare task definition: {e:?}");
-                    failed_jobs.extend(job_id);
+                    unprepared_jobs.extend(job_id.map(|job_id| (job_id, e.to_string())));
                 }
             }
         }
 
-        if !multi_tasks.is_empty() {
-            failed_jobs.extend(
-                self.launcher
-                    .launch_tasks(executor, multi_tasks, executor_manager)
-                    .await?,
-            );
-        }
+        let rejected_jobs = if multi_tasks.is_empty() {
+            HashSet::new()
+        } else {
+            self.launcher
+                .launch_tasks(executor, multi_tasks, executor_manager)
+                .await?
+        };
 
-        Ok(failed_jobs)
+        Ok((unprepared_jobs, rejected_jobs))
     }
 
     #[allow(dead_code)]
@@ -1043,6 +1363,7 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
             let restricted = restrict_plan_to_partitions(
                 task.plan.clone(),
                 &task.global_input_partition_ids,
+                self.partition_sliceable_resolver.as_deref(),
             )?;
             let mut plan_buf: Vec<u8> = vec![];
             let plan_proto = PhysicalPlanNode::try_from_physical_plan(restricted, codec)?;
@@ -1239,8 +1560,15 @@ mod tests {
     use super::*;
     use crate::cluster::JobStateEventStream;
     use crate::cluster::memory::InMemoryJobState;
-    use crate::test_utils::{mock_completed_task, mock_executor, test_aggregation_plan};
+    use crate::state::execution_graph::ExecutionGraph;
+    use crate::test_utils::{
+        drain_tasks_with_executor, fail_plan_rewrites, join_aggregate_sort_logical_plan,
+        mock_completed_task, mock_executor,
+        revive_graph_and_complete_next_stage_with_executor, test_aggregation_plan,
+        test_aggregation_plan_with_job_id,
+    };
     use ballista_core::serde::protobuf::job_status::Status;
+    use ballista_core::serde::protobuf::task_status;
     use ballista_core::utils::{default_config_producer, default_session_builder};
     use datafusion_proto::protobuf::LogicalPlanNode;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1372,6 +1700,14 @@ mod tests {
                 .await
         }
 
+        async fn new_context(
+            &self,
+            session_id: &str,
+            config: &SessionConfig,
+        ) -> Result<Arc<SessionContext>> {
+            self.inner.new_context(session_id, config).await
+        }
+
         async fn remove_session(&self, session_id: &str) -> Result<()> {
             self.inner.remove_session(session_id).await
         }
@@ -1418,14 +1754,7 @@ mod tests {
             // contains Running until terminal persistence updates it.
             let mut graph = active_graph.write().await;
             let executor = mock_executor("executor-1".to_string());
-            while let Some(task) = graph.pop_next_task(&executor.id)? {
-                graph.update_task_status(
-                    &executor,
-                    vec![mock_completed_task(task, &executor.id)],
-                    1,
-                    1,
-                )?;
-            }
+            drain_tasks_with_executor(graph.as_mut(), &executor)?;
             graph.succeed_job()?;
         }
 
@@ -1433,14 +1762,303 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retired_task_refunds_vcores_after_successful_job_eviction() -> Result<()> {
+        use crate::cluster::bind_task_bias;
+        use crate::state::execution_graph::ExecutionGraph;
+        use ballista_core::serde::protobuf::AvailableVcores;
+
+        let mut config = SessionConfig::new().with_target_partitions(2);
+        config
+            .options_mut()
+            .optimizer
+            .enable_round_robin_repartition = false;
+        let ctx = SessionContext::new_with_config(config);
+        let plan = join_aggregate_sort_logical_plan();
+        let job_id: JobId = "retired-task-refund".into();
+        let mut graph = AdaptiveExecutionGraph::try_new(
+            "scheduler",
+            &job_id,
+            "",
+            &ctx,
+            &plan,
+            0,
+            SchedulerExtensions::default(),
+        )
+        .await?;
+        graph.revive();
+        let graph: ExecutionGraphBox = Box::new(graph);
+        let state = Arc::new(InMemoryJobState::new(
+            "scheduler".to_string(),
+            Arc::new(default_session_builder),
+            Arc::new(default_config_producer),
+        ));
+        state.accept_job(&job_id, "", 0)?;
+        state.submit_job(job_id.clone(), &graph, None).await?;
+        let manager = TestTaskManager::new(
+            state,
+            BallistaCodec::default(),
+            "scheduler".to_string(),
+            "localhost:50050".to_string(),
+            Arc::new(SchedulerConfig::default()),
+        );
+        manager
+            .active_job_cache
+            .insert(job_id.clone(), JobInfoCache::new(graph));
+        let executor = mock_executor("executor-1".to_string());
+        let mut budget = AvailableVcores {
+            executor_id: executor.id.clone(),
+            vcores: 4,
+        };
+        let mut bound =
+            bind_task_bias(vec![&mut budget], manager.get_running_job_cache(), |_| {
+                false
+            })
+            .await
+            .bound_tasks;
+        assert!(bound.len() >= 2, "both join inputs must be in flight");
+        manager.record_task_reservations(&bound);
+        let (_, held) = bound.remove(0);
+        let held_vcores = held.vcores_consumed;
+        assert!(held_vcores > 0);
+        let late = mock_completed_task(held.clone(), &executor.id);
+
+        for _ in 0..20 {
+            let statuses: Vec<_> = bound
+                .into_iter()
+                .map(|(_, task)| {
+                    let mut status = mock_completed_task(task, &executor.id);
+                    if let Some(task_status::Status::Successful(successful)) =
+                        &mut status.status
+                    {
+                        // The empty sibling makes the held join input redundant.
+                        for partition in &mut successful.partitions {
+                            partition.num_rows = 0;
+                            partition.num_batches = 0;
+                            partition.num_bytes = 0;
+                        }
+                    }
+                    status
+                })
+                .collect();
+            budget.vcores += manager.take_vcores_for_statuses(&executor.id, &statuses);
+            manager.update_task_statuses(&executor, statuses).await?;
+            let active = manager.get_active_execution_graph(&job_id).unwrap();
+            let mut graph = active.write().await;
+            if graph.is_successful() {
+                assert!(!graph.stages().contains_key(&held.key.stage_id));
+                break;
+            }
+            graph.revive();
+            drop(graph);
+            bound = bind_task_bias(
+                vec![&mut budget],
+                manager.get_running_job_cache(),
+                |_| false,
+            )
+            .await
+            .bound_tasks;
+            assert!(!bound.is_empty(), "job must progress without the held task");
+            manager.record_task_reservations(&bound);
+        }
+        assert!(
+            manager
+                .get_active_execution_graph(&job_id)
+                .unwrap()
+                .read()
+                .await
+                .is_successful()
+        );
+        assert_eq!(budget.vcores, 4 - held_vcores);
+        manager.succeed_job(&job_id, |_| async { Ok(()) }).await?;
+        assert!(manager.get_active_execution_graph(&job_id).is_none());
+        assert_eq!(manager.outstanding_task_reservations.len(), 1);
+
+        // Production refunds before updating the (now evicted) execution graph.
+        let refunded =
+            manager.take_vcores_for_statuses(&executor.id, &[late.clone(), late.clone()]);
+        assert_eq!(refunded, held_vcores);
+        budget.vcores += refunded;
+        assert_eq!(budget.vcores, 4, "all executor capacity must be restored");
+        assert_eq!(
+            manager.take_vcores_for_statuses(&executor.id, std::slice::from_ref(&late)),
+            0
+        );
+        assert!(manager.outstanding_task_reservations.is_empty());
+        assert!(
+            manager
+                .update_task_statuses(&executor, vec![late])
+                .await?
+                .events
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn task_status_error_does_not_drop_other_jobs_updates() -> Result<()> {
+        let (manager, _, _, invalid_graph) = setup_job(false).await?;
+        let executor = mock_executor("executor-1".to_string());
+        let invalid_task = invalid_graph
+            .write()
+            .await
+            .pop_next_task(&executor.id)?
+            .expect("job should have a task to assign");
+        let mut invalid_status = mock_completed_task(invalid_task, &executor.id);
+        invalid_status.stage_id = u32::MAX;
+
+        let mut valid_graph: ExecutionGraphBox =
+            Box::new(test_aggregation_plan_with_job_id(2, &"valid-job".into()).await);
+        let valid_job_id = valid_graph.job_id().clone();
+        let valid_task = valid_graph
+            .pop_next_task(&executor.id)?
+            .expect("other job should have a task to assign");
+        let stage_id = valid_task.key.stage_id;
+        let task_id = valid_task.key.task_id;
+        let valid_status = mock_completed_task(valid_task, &executor.id);
+        manager
+            .active_job_cache
+            .insert(valid_job_id.clone(), JobInfoCache::new(valid_graph));
+
+        manager
+            .update_task_statuses(&executor, vec![invalid_status, valid_status])
+            .await?;
+
+        let graph = manager
+            .get_active_execution_graph(&valid_job_id)
+            .expect("other job should remain active");
+        let graph = graph.read().await;
+        let task_info = &graph.stages()[&stage_id]
+            .task_infos()
+            .expect("assigned stage should have task information")[task_id];
+        assert!(matches!(
+            task_info.task_status,
+            task_status::Status::Successful(_)
+        ));
+        Ok(())
+    }
+
+    /// Builds a two-stage aggregation graph whose first stage completed on
+    /// `executor` and whose second stage has a task running on it, so losing
+    /// the executor forces the second stage to roll back.
+    async fn graph_with_stage_two_running_on(
+        job_id: &JobId,
+        executor: &ExecutorMetadata,
+    ) -> Result<StaticExecutionGraph> {
+        let mut graph = test_aggregation_plan_with_job_id(2, job_id).await;
+        revive_graph_and_complete_next_stage_with_executor(&mut graph, executor)?;
+        graph.revive();
+        graph
+            .pop_next_task(&executor.id)?
+            .expect("second stage should have a task to assign");
+        Ok(graph)
+    }
+
+    /// Makes the running stage of `graph` impossible to roll back by wrapping
+    /// its plan in a node whose rewrite always fails.
+    fn fail_running_stage_rollback(graph: &mut StaticExecutionGraph) {
+        let running_stage_id = graph
+            .stages()
+            .iter()
+            .find_map(|(stage_id, stage)| {
+                matches!(stage, ExecutionStage::Running(_)).then_some(*stage_id)
+            })
+            .expect("graph should have a running stage");
+        match graph.stages_mut().get_mut(&running_stage_id) {
+            Some(ExecutionStage::Running(stage)) => {
+                fail_plan_rewrites(&mut stage.plan);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[tokio::test]
+    async fn executor_lost_fails_job_instead_of_hanging_when_rollback_fails() -> Result<()>
+    {
+        let (manager, _, _, _) = setup_job(false).await?;
+        let dead = mock_executor("executor-dead".to_string());
+
+        let mut graph =
+            graph_with_stage_two_running_on(&"doomed-job".into(), &dead).await?;
+        fail_running_stage_rollback(&mut graph);
+        let job_id = graph.job_id().clone();
+        manager
+            .active_job_cache
+            .insert(job_id.clone(), JobInfoCache::new(Box::new(graph)));
+
+        let outcome = manager.executor_lost(&dead.id).await?;
+
+        let (_, reason, _) = outcome
+            .failed_jobs
+            .iter()
+            .find(|(failed_id, _, _)| *failed_id == job_id)
+            .expect("job whose rollback failed should be failed, not left hanging");
+        assert!(reason.contains("failed to roll back"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn executor_lost_recovers_other_jobs_when_one_rollback_fails() -> Result<()> {
+        let (manager, _, _, _) = setup_job(false).await?;
+        let dead = mock_executor("executor-dead".to_string());
+
+        let mut doomed_graph =
+            graph_with_stage_two_running_on(&"doomed-job".into(), &dead).await?;
+        fail_running_stage_rollback(&mut doomed_graph);
+        let doomed_job_id = doomed_graph.job_id().clone();
+        manager.active_job_cache.insert(
+            doomed_job_id.clone(),
+            JobInfoCache::new(Box::new(doomed_graph)),
+        );
+
+        let survivor_graph =
+            graph_with_stage_two_running_on(&"survivor-job".into(), &dead).await?;
+        let survivor_job_id = survivor_graph.job_id().clone();
+        manager.active_job_cache.insert(
+            survivor_job_id.clone(),
+            JobInfoCache::new(Box::new(survivor_graph)),
+        );
+
+        let outcome = manager.executor_lost(&dead.id).await?;
+
+        assert!(
+            outcome
+                .failed_jobs
+                .iter()
+                .any(|(job_id, _, _)| *job_id == doomed_job_id),
+            "doomed job should be failed"
+        );
+        assert!(
+            outcome
+                .failed_jobs
+                .iter()
+                .all(|(job_id, _, _)| *job_id != survivor_job_id),
+            "survivor job should not be failed"
+        );
+
+        let graph = manager
+            .get_active_execution_graph(&survivor_job_id)
+            .expect("survivor job should remain active");
+        let graph = graph.read().await;
+        assert!(
+            graph
+                .stages()
+                .values()
+                .any(|stage| matches!(stage, ExecutionStage::UnResolved(_))),
+            "survivor job's second stage should roll back to unresolved"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn successful_job_stays_visible_and_unlocked_until_persisted() -> Result<()> {
         let (manager, state, job_id, active_graph) = setup_job(true).await?;
         let manager_for_save = manager.clone();
         let job_id_for_save = job_id.clone();
-        let save =
-            tokio::spawn(
-                async move { manager_for_save.succeed_job(&job_id_for_save).await },
-            );
+        let save = tokio::spawn(async move {
+            manager_for_save
+                .succeed_job(&job_id_for_save, |_| async { Ok(()) })
+                .await
+        });
 
         timeout(Duration::from_secs(1), state.save_started.notified())
             .await
@@ -1471,16 +2089,99 @@ mod tests {
         Ok(())
     }
 
+    /// A pipelined job's reservation is handed back even when its terminal
+    /// state cannot be saved: it has already been taken from the graph, so
+    /// nothing else would release it.
+    #[tokio::test]
+    async fn failed_terminal_save_still_releases_a_pipelined_reservation() -> Result<()> {
+        use crate::state::execution_graph::ExecutionGraph;
+        use crate::state::pipelined_graph::{PlacementDecision, plan_placement};
+        use crate::test_utils::{pipelined_graph_from_physical, test_join_plan};
+        use ballista_core::serde::protobuf::AvailableVcores;
+
+        let state = Arc::new(BlockingJobState::new());
+        state.failures_remaining.store(1, Ordering::SeqCst);
+        let job_state: Arc<dyn JobState> = state.clone();
+        let manager: TestTaskManager = TaskManager::new(
+            job_state,
+            BallistaCodec::default(),
+            "test-scheduler".to_string(),
+            "localhost:50050".to_string(),
+            Arc::new(SchedulerConfig::default()),
+        );
+
+        let mut graph = pipelined_graph_from_physical(
+            test_join_plan(4).await.physical_plan(),
+            SessionConfig::new_with_ballista(),
+        );
+        let available: Vec<AvailableVcores> = ["a", "b"]
+            .into_iter()
+            .map(|id| AvailableVcores {
+                executor_id: id.to_owned(),
+                vcores: 4,
+            })
+            .collect();
+        let PlacementDecision::Fits(placement) =
+            plan_placement(&graph.placement_requirements().unwrap(), &available, 8, 0)
+        else {
+            panic!("the job should fit");
+        };
+        let executors = ["a", "b"]
+            .into_iter()
+            .map(|id| (id.to_owned(), mock_executor(id.to_owned())))
+            .collect();
+        for (executor_id, task) in graph.place(&placement, &executors)? {
+            graph.update_task_status(
+                &mock_executor(executor_id.clone()),
+                vec![mock_completed_task(task, &executor_id)],
+                1,
+                1,
+            )?;
+        }
+        assert!(graph.is_successful());
+
+        let job_id = graph.job_id().clone();
+        let graph: ExecutionGraphBox = Box::new(graph);
+        state.accept_job(&job_id, "", 0)?;
+        state.submit_job(job_id.clone(), &graph, None).await?;
+        manager
+            .active_job_cache
+            .insert(job_id.clone(), JobInfoCache::new(graph));
+
+        let released: Arc<parking_lot::Mutex<Vec<ExecutorSlot>>> = Arc::default();
+        let recorder = released.clone();
+        let save = tokio::spawn(async move {
+            manager
+                .succeed_job(&job_id, |reservation| async move {
+                    recorder.lock().extend(reservation);
+                    Ok(())
+                })
+                .await
+        });
+        timeout(Duration::from_secs(1), state.save_started.notified())
+            .await
+            .expect("terminal save should start");
+        state.allow_save.notify_one();
+        assert!(save.await.expect("succeed_job should not panic").is_err());
+
+        let mut released = released.lock().clone();
+        released.sort();
+        assert!(!released.is_empty());
+        assert_eq!(released, placement.reservation);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn failed_terminal_save_is_not_retried_and_evicts_local_cache() -> Result<()> {
         let (manager, state, job_id, active_graph) = setup_job(true).await?;
         state.failures_remaining.store(1, Ordering::SeqCst);
         let manager_for_save = manager.clone();
         let job_id_for_save = job_id.clone();
-        let save =
-            tokio::spawn(
-                async move { manager_for_save.succeed_job(&job_id_for_save).await },
-            );
+        let save = tokio::spawn(async move {
+            manager_for_save
+                .succeed_job(&job_id_for_save, |_| async { Ok(()) })
+                .await
+        });
 
         timeout(Duration::from_secs(1), state.save_started.notified())
             .await
@@ -1517,11 +2218,12 @@ mod tests {
     async fn aborted_tasks_are_cancelled_before_terminal_persistence() -> Result<()> {
         let (manager, state, job_id, active_graph) = setup_job(false).await?;
         let executor = mock_executor("executor-1".to_string());
-        active_graph
+        let task = active_graph
             .write()
             .await
             .pop_next_task(&executor.id)?
             .expect("job should have a task to assign");
+        manager.record_task_reservations(&[(executor.id.clone(), task)]);
 
         let cancelled_tasks = Arc::new(AtomicUsize::new(0));
         let cancelled_tasks_for_abort = cancelled_tasks.clone();
@@ -1622,3 +2324,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod reservations_tests;

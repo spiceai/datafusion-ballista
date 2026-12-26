@@ -25,7 +25,9 @@ use crate::{execution_loop, executor::Executor, flight_service::BallistaFlightSe
 use arrow_flight::flight_service_server::FlightServiceServer;
 use ballista_core::extension::SessionConfigExt;
 use ballista_core::registry::BallistaFunctionRegistry;
-use ballista_core::utils::{GrpcServerConfig, default_config_producer};
+use ballista_core::utils::{
+    GrpcServerConfig, default_config_producer, tcp_incoming_from_listener,
+};
 use ballista_core::{
     BALLISTA_PROTOCOL_VERSION, BALLISTA_VERSION,
     error::Result,
@@ -38,6 +40,7 @@ use ballista_core::{
 use ballista_core::{ConfigProducer, RuntimeProducer};
 use datafusion::execution::{SessionState, SessionStateBuilder};
 use log::info;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -84,7 +87,12 @@ pub async fn new_standalone_executor_from_state(
 /// by accepting custom producers for session config, runtime environment,
 /// codec, and function registry.
 ///
-/// The executor binds to a random available port on localhost.
+/// The executor binds to a random available port on localhost. It polls the
+/// scheduler for work, unless `ballista.standalone.task_scheduling_policy` is
+/// `push-staged` or the configuration asks for pipelined execution: then it
+/// registers with the scheduler and takes the tasks the
+/// scheduler pushes to it, and expects a standalone scheduler started from the
+/// same configuration.
 pub async fn new_standalone_executor_from_builder(
     scheduler: SchedulerGrpcClient<Channel>,
     vcores: usize,
@@ -98,12 +106,39 @@ pub async fn new_standalone_executor_from_builder(
     let address = listener.local_addr()?;
     info!("Ballista v{BALLISTA_VERSION} Rust Executor listening on {address:?}");
 
+    let config = config_producer();
+    let max_message_size = config.ballista_grpc_client_max_message_size();
+    let push_staged = matches!(
+        config
+            .ballista_config()
+            .standalone_task_scheduling_policy()?,
+        ballista_core::config::TaskSchedulingPolicy::PushStaged
+    );
+
+    // A push-staged executor serves the scheduler's task launches on a gRPC
+    // port of its own. Bind it now and keep it bound until the server takes it
+    // over, so no other port-0 bind in this process can be handed the same
+    // number in between. Bind it on the Flight listener's address: the
+    // scheduler dials it by the `localhost` name the executor registers, and
+    // a listener on the other address family (127.0.0.1 next to a scheduler
+    // on ::1) can be handed the scheduler's own port number, so the
+    // scheduler's launches would reach the scheduler instead.
+    let grpc_listener = if push_staged {
+        Some(TcpListener::bind(SocketAddr::new(address.ip(), 0)).await?)
+    } else {
+        None
+    };
+    let grpc_port = match &grpc_listener {
+        Some(listener) => listener.local_addr()?.port(),
+        // TODO Make it configurable
+        None => 50020,
+    };
+
     let executor_meta = ExecutorRegistration {
         id: new_instance_id(), // assign this executor a unique ID
         host: Some("localhost".to_string()),
         port: address.port() as u32,
-        // TODO Make it configurable
-        grpc_port: 50020,
+        grpc_port: grpc_port as u32,
         specification: Some(
             ExecutorSpecification::default()
                 .with_vcores(vcores as u32)
@@ -112,9 +147,6 @@ pub async fn new_standalone_executor_from_builder(
         os_info: Some(ExecutorOperatingSystemSpecification::default().into()),
         ballista_protocol_version: BALLISTA_PROTOCOL_VERSION,
     };
-
-    let config = config_producer();
-    let max_message_size = config.ballista_grpc_client_max_message_size();
 
     let work_dir = TempDir::new()?.path().to_str().unwrap().to_string();
 
@@ -131,28 +163,71 @@ pub async fn new_standalone_executor_from_builder(
         None,
     ));
 
-    let service = BallistaFlightService::new();
+    let service = BallistaFlightService::new()
+        .with_pipelined_registry(executor.pipelined_registry().clone());
     let server = FlightServiceServer::new(service)
         .max_decoding_message_size(max_message_size)
         .max_encoding_message_size(max_message_size);
 
+    // tonic ignores the builder's `tcp_nodelay` and `tcp_keepalive` on a
+    // pre-bound listener, so they are set on the incoming stream.
+    let grpc_server_config = GrpcServerConfig::default();
+    let incoming = tcp_incoming_from_listener(listener, &grpc_server_config);
     tokio::spawn(
-        create_grpc_server(&GrpcServerConfig::default())
+        create_grpc_server(&grpc_server_config)
             .add_service(server)
-            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(
-                listener,
-            )),
+            .serve_with_incoming(incoming),
     );
 
-    tokio::spawn(execution_loop::poll_loop(
-        scheduler,
-        executor,
-        codec,
-        None,
-        None,
-        None,
-        crate::health::ExecutorHealth::new(),
-    ));
+    if let Some(grpc_listener) = grpc_listener {
+        let process_config = crate::executor_process::ExecutorProcessConfig {
+            bind_host: address.ip().to_string(),
+            port: address.port(),
+            grpc_port,
+            vcores,
+            task_scheduling_policy:
+                ballista_core::config::TaskSchedulingPolicy::PushStaged,
+            grpc_max_decoding_message_size: max_message_size as u32,
+            grpc_max_encoding_message_size: max_message_size as u32,
+            ..Default::default()
+        };
+        let shutdown = crate::shutdown::ShutdownNotifier::new();
+        let (stop_send, stop_receive) = tokio::sync::mpsc::channel::<bool>(10);
+        let incoming =
+            tcp_incoming_from_listener(grpc_listener, &process_config.grpc_server_config);
+        info!(
+            "Ballista v{BALLISTA_VERSION} Rust Executor Grpc Server listening on {}",
+            SocketAddr::new(address.ip(), grpc_port)
+        );
+        crate::executor_server::startup_with_incoming(
+            scheduler,
+            Arc::new(process_config),
+            executor,
+            codec,
+            stop_send,
+            &shutdown,
+            crate::health::ExecutorHealth::new(),
+            incoming,
+        )
+        .await?;
+        // The executor's loops stop when the notifier is dropped, and its
+        // `stop_executor` handler panics if the stop channel's receiver is
+        // dropped, so keep both for the life of the runtime.
+        tokio::spawn(async move {
+            let _keep_alive = (shutdown, stop_receive);
+            futures::future::pending::<()>().await
+        });
+    } else {
+        tokio::spawn(execution_loop::poll_loop(
+            scheduler,
+            executor,
+            codec,
+            None,
+            None,
+            None,
+            crate::health::ExecutorHealth::new(),
+        ));
+    }
     Ok(())
 }
 

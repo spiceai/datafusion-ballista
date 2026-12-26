@@ -19,11 +19,11 @@
 //!
 //! Code that awaits a remote system marks the wait with DataFusion's
 //! [`IoWaitExt::io_wait`](datafusion::common::runtime::IoWaitExt::io_wait).
-//! When an application sets [`VcoreHook`](crate::vcore_permit::VcoreHook) as
-//! DataFusion's [`IoWaitHook`](datafusion::common::runtime::IoWaitHook), every
+//! When an application sets [`VcoreHook`] as
+//! DataFusion's [`IoWaitHook`], every
 //! task the executor runs counts those waits on its
-//! [`VcorePermit`](crate::vcore_permit::VcorePermit). Once a wait has been in
-//! flight for [`LEND_AFTER`](crate::vcore_permit::LEND_AFTER) with no part of
+//! [`VcorePermit`]. Once a wait has been in
+//! flight for [`LEND_AFTER`] with no part of
 //! the task being polled, the task's vcore goes back to the executor, which
 //! can start another task on it. Before any part of the task runs again it
 //! takes a vcore back, waiting for one if none is free.
@@ -199,7 +199,8 @@ struct Held {
     closed: bool,
 }
 
-/// A task's vcore, lent while all of the task is waiting on remote I/O.
+/// A task's vcores (one unless made by [`with_count`](Self::with_count)), lent
+/// while all of the task is waiting on remote I/O.
 ///
 /// The executor creates one per task, [`acquire`](Self::acquire)s it before
 /// the task runs, runs the task through [`run`](Self::run), and
@@ -211,6 +212,8 @@ struct Held {
 #[derive(Debug)]
 pub struct VcorePermit {
     vcores: Arc<Semaphore>,
+    /// Vcores the task holds while it runs, lent and taken back together.
+    count: u32,
     lend_after: Duration,
     held: Mutex<Held>,
     /// Mirrors `held.vcore.is_none()` for the poll path; written under `held`.
@@ -230,8 +233,20 @@ impl VcorePermit {
     /// A permit drawing from `vcores`. It holds no vcore until
     /// [`acquire`](Self::acquire) succeeds.
     pub fn new(vcores: Arc<Semaphore>, lend_after: Duration) -> Arc<Self> {
+        Self::with_count(vcores, 1, lend_after)
+    }
+
+    /// As [`new`](Self::new), for a task that holds `count` vcores while it
+    /// runs. `count` must not exceed the vcores `vcores` ever has, or the task
+    /// never starts.
+    pub fn with_count(
+        vcores: Arc<Semaphore>,
+        count: u32,
+        lend_after: Duration,
+    ) -> Arc<Self> {
         Arc::new(Self {
             vcores,
+            count,
             lend_after,
             held: Mutex::new(Held::default()),
             lent: AtomicBool::new(true),
@@ -250,7 +265,9 @@ impl VcorePermit {
     ///
     /// Fails if the executor's vcore semaphore was closed (shutdown).
     pub async fn acquire(&self) -> Result<(), AcquireError> {
-        let vcore = Arc::clone(&self.vcores).acquire_owned().await?;
+        let vcore = Arc::clone(&self.vcores)
+            .acquire_many_owned(self.count)
+            .await?;
         let mut held = self.lock();
         if !held.closed && held.vcore.is_none() {
             held.vcore = Some(vcore);
@@ -475,8 +492,9 @@ impl VcorePermit {
             return resume.clone();
         }
         let permit = Arc::downgrade(self);
-        let (vcore, abort) =
-            futures::future::abortable(Arc::clone(&self.vcores).acquire_owned());
+        let (vcore, abort) = futures::future::abortable(
+            Arc::clone(&self.vcores).acquire_many_owned(self.count),
+        );
         let resume = async move {
             let started = Instant::now();
             let vcore = vcore.await;

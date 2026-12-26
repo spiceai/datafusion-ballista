@@ -24,12 +24,13 @@ use ballista_core::extension::SessionConfigExt;
 use ballista_core::serde::BallistaCodec;
 use ballista_core::utils::{
     GrpcServerConfig, create_grpc_server, default_config_producer,
-    default_session_builder,
+    default_session_builder, tcp_incoming_from_listener,
 };
 use ballista_core::{
     BALLISTA_VERSION, error::Result,
     serde::protobuf::scheduler_grpc_server::SchedulerGrpcServer,
 };
+use datafusion::DATAFUSION_VERSION;
 use datafusion::execution::SessionState;
 use datafusion::prelude::SessionConfig;
 use datafusion_proto::protobuf::LogicalPlanNode;
@@ -72,6 +73,12 @@ pub async fn new_standalone_scheduler_from_state(
 
 /// Creates a standalone scheduler with custom session builder, config producer, and codec.
 ///
+/// The scheduler waits for executors to poll it for work, unless
+/// `ballista.standalone.task_scheduling_policy` is `push-staged` or the
+/// configuration asks for pipelined execution: then it pushes tasks to
+/// executors, which a standalone executor started from the same
+/// configuration supports.
+///
 /// Returns the socket address the scheduler is listening on.
 pub async fn new_standalone_scheduler_with_builder(
     session_builder: crate::scheduler_server::SessionBuilder,
@@ -79,20 +86,34 @@ pub async fn new_standalone_scheduler_with_builder(
     codec: BallistaCodec,
 ) -> Result<SocketAddr> {
     let config = config_producer();
+    let policy = config
+        .ballista_config()
+        .standalone_task_scheduling_policy()?;
+
+    // Let the OS assign a random, free port. Bound before the scheduler is
+    // built so the scheduler can advertise its real address: push-staged
+    // executors report task status to the endpoint each launch names.
+    let listener = TcpListener::bind("localhost:0").await?;
+    let addr = listener.local_addr()?;
+    let endpoint = format!("localhost:{}", addr.port());
 
     let cluster =
-        BallistaCluster::new_memory("localhost:50050", session_builder, config_producer);
+        BallistaCluster::new_memory(&endpoint, session_builder, config_producer);
 
     let metrics_collector = default_metrics_collector()?;
 
+    let mut scheduler_config = SchedulerConfig::default().with_scheduler_policy(policy);
+
+    if let Some(resolver) = config.ballista_partition_sliceable_resolver() {
+        scheduler_config = scheduler_config.with_partition_sliceable_resolver(resolver);
+    }
+
     let mut scheduler_server: SchedulerServer<LogicalPlanNode, PhysicalPlanNode> =
         SchedulerServer::new(
-            "localhost:50050".to_owned(),
+            endpoint,
             cluster,
             codec,
-            Arc::new(SchedulerConfig::default().with_scheduler_policy(
-                ballista_core::config::TaskSchedulingPolicy::PullStaged,
-            )),
+            Arc::new(scheduler_config),
             metrics_collector,
         );
 
@@ -101,16 +122,17 @@ pub async fn new_standalone_scheduler_with_builder(
         .max_decoding_message_size(config.ballista_grpc_client_max_message_size())
         .max_encoding_message_size(config.ballista_grpc_client_max_message_size());
 
-    // Let the OS assign a random, free port
-    let listener = TcpListener::bind("localhost:0").await?;
-    let addr = listener.local_addr()?;
-    info!("Ballista v{BALLISTA_VERSION} Rust Scheduler listening on {addr:?}");
+    info!(
+        "Ballista Scheduler v{BALLISTA_VERSION} (DataFusion v{DATAFUSION_VERSION}) listening on {addr:?}"
+    );
+    let grpc_server_config = GrpcServerConfig::default();
+    let incoming = tcp_incoming_from_listener(listener, &grpc_server_config);
     tokio::spawn(
-        create_grpc_server(&GrpcServerConfig::default())
+        create_grpc_server(&grpc_server_config)
             .add_service(server)
-            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(
-                listener,
-            )),
+            // tonic ignores the builder's `tcp_nodelay` and `tcp_keepalive` on a
+            // pre-bound listener, so they are set on the incoming stream.
+            .serve_with_incoming(incoming),
     );
 
     Ok(addr)

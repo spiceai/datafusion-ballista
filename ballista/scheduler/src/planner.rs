@@ -20,43 +20,47 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::cache::is_external_stage_id;
 use ballista_core::JobId;
 use ballista_core::config::BallistaConfig;
 use ballista_core::error::{BallistaError, Result};
 use ballista_core::execution_plans::ShuffleWriter;
-use ballista_core::execution_plans::sort_shuffle::SortShuffleConfig;
+use ballista_core::execution_plans::sort_shuffle::{ShuffleRouting, SortShuffleConfig};
 use ballista_core::{
     execution_plans::{
-        RangeShuffleReaderExec, ShuffleReaderExec, ShuffleWriterExec,
-        SortShuffleWriterExec, UnresolvedShuffleExec,
+        PartitionIdRepartitionExec, RangeShuffleReaderExec, ShuffleReaderExec,
+        ShuffleWriterExec, SortShuffleWriterExec, UnresolvedShuffleExec,
+        preserves_partitioning,
     },
     serde::scheduler::PartitionLocation,
 };
 use datafusion::arrow::datatypes::DataType;
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::not_impl_err;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::config::ConfigOptions;
+use datafusion::physical_expr::LexOrdering;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::ensure_requirements::EnsureRequirements;
 use datafusion::physical_plan::StatisticsArgs;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
-use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::joins::{
     CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode,
 };
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::statistics::StatisticsContext;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{
-    ChildrenPropertiesMode, ExecutionPlan, Partitioning, ReplaceChildrenOptions,
-    replace_children_if_necessary,
+    ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties, Partitioning,
+    ReplaceChildrenOptions, replace_children_if_necessary,
 };
 
 use crate::physical_optimizer::join_selection::{
     collect_left_broadcast_safe, should_swap_join_order,
 };
-use crate::state::task_builder::restrict_plan_to_partitions;
+use crate::state::task_builder::branch_splits;
 use log::{debug, info};
 
 type PartialQueryStageResult = (Arc<dyn ExecutionPlan>, Vec<Arc<dyn ShuffleWriter>>);
@@ -120,6 +124,7 @@ impl DistributedPlanner for DefaultDistributedPlanner {
         config: &ConfigOptions,
     ) -> Result<Vec<Arc<dyn ShuffleWriter>>> {
         info!("planning query stages for job {job_id}");
+        let execution_plan = gather_null_aware_probes(execution_plan)?;
         let (new_plan, mut stages) =
             self.plan_query_stages_internal(job_id, execution_plan, config)?;
         stages.push(create_shuffle_writer_with_config(
@@ -131,6 +136,135 @@ impl DistributedPlanner for DefaultDistributedPlanner {
         )?);
         Ok(stages)
     }
+}
+
+/// Whether `plan` merges all its input partitions into one.
+pub(crate) fn gathers_partitions(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    plan.is::<CoalescePartitionsExec>() || plan.is::<SortPreservingMergeExec>()
+}
+
+/// The order `join` relies on its probe (right) side to keep once that side is
+/// gathered into one partition, or `None` if the join doesn't keep it.
+///
+/// DataFusion sorts the probe side of a join that keeps its order below the
+/// join, and above it only merges the join's output partitions, so nothing
+/// restores an order lost when the probe is gathered.
+pub(crate) fn gathered_probe_ordering(join: &dyn ExecutionPlan) -> Option<LexOrdering> {
+    if !join.maintains_input_order()[1] {
+        return None;
+    }
+    let mut properties = join.children()[1].equivalence_properties().clone();
+    // The ordering leaves out a column that is constant within each partition,
+    // but the merged rows have to be sorted by it too.
+    properties.clear_per_partition_constants();
+    properties.output_ordering()
+}
+
+/// Gathers a join's `probe` side into one partition, merging by `ordering` if
+/// there is one.
+pub(crate) fn gather_probe(
+    probe: Arc<dyn ExecutionPlan>,
+    ordering: Option<LexOrdering>,
+) -> Arc<dyn ExecutionPlan> {
+    match ordering {
+        Some(ordering) => Arc::new(SortPreservingMergeExec::new(ordering, probe)),
+        None => Arc::new(CoalescePartitionsExec::new(probe)),
+    }
+}
+
+/// The probe side of `join`, gathered into one partition. It stays gathered
+/// however many partitions it reports, as some scans report one output partition
+/// during planning but expand to more when the distributed stage is built.
+fn gathered_probe(join: &HashJoinExec) -> Arc<dyn ExecutionPlan> {
+    let probe = Arc::clone(join.right());
+    if gathers_partitions(&probe) {
+        probe
+    } else {
+        gather_probe(probe, gathered_probe_ordering(join))
+    }
+}
+
+fn is_null_aware_join(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    plan.downcast_ref::<HashJoinExec>()
+        .is_some_and(|join| join.null_aware)
+}
+
+/// Gathers the probe side of each null-aware join, and sorts the input of each
+/// `SortPreservingMergeExec` above one that is no longer in order.
+///
+/// One merge can't keep every order the separate probe partitions had. It loses
+/// one by a column constant within each partition, such as a literal in each
+/// branch of a `UNION ALL`, which DataFusion leaves out of the sorts below the
+/// join, and all but one of the independent orders of a file sorted several ways.
+fn gather_null_aware_probes(
+    plan: Arc<dyn ExecutionPlan>,
+) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+    let gathered = plan.transform_up(|node| {
+        let children: Vec<Arc<dyn ExecutionPlan>> = if let Some(join) =
+            node.downcast_ref::<HashJoinExec>()
+            && join.null_aware
+        {
+            vec![Arc::clone(join.left()), gathered_probe(join)]
+        } else if let Some(merge) = node.downcast_ref::<SortPreservingMergeExec>()
+            && !merge
+                .input()
+                .equivalence_properties()
+                .ordering_satisfy(merge.expr().clone())?
+            && merge
+                .input()
+                .exists(|input| Ok(is_null_aware_join(input)))?
+        {
+            let input = without_merge_fetch(merge)?;
+            let sort = SortExec::new(merge.expr().clone(), input)
+                .with_fetch(merge.fetch())
+                .with_preserve_partitioning(true);
+            vec![Arc::new(sort)]
+        } else {
+            return Ok(Transformed::no(node));
+        };
+        Ok(Transformed::yes(replace_children_if_necessary(
+            node, children,
+        )?))
+    })?;
+    Ok(gathered.data)
+}
+
+/// The input of `merge` without the row limit `merge` pushed down to a
+/// null-aware join, which would keep the first rows of another order.
+///
+/// Errors if a limit is left on or above the join, as it may be one of the
+/// query's own.
+fn without_merge_fetch(
+    merge: &SortPreservingMergeExec,
+) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+    let input = Arc::clone(merge.input()).transform_down(|node| {
+        let recursion = if is_null_aware_join(&node) {
+            TreeNodeRecursion::Jump
+        } else if preserves_partitioning(node.as_ref()) {
+            TreeNodeRecursion::Continue
+        } else {
+            return Ok(Transformed::new(node, false, TreeNodeRecursion::Jump));
+        };
+        let without_fetch = (node.fetch().is_some() && node.fetch() == merge.fetch())
+            .then(|| node.with_fetch(None))
+            .flatten();
+        Ok(match without_fetch {
+            Some(node) => Transformed::new(node, true, recursion),
+            None => Transformed::new(node, false, recursion),
+        })
+    })?;
+    let has_limit = input.data.exists(|node| {
+        Ok(node.fetch().is_some()
+            && node.exists(|below| Ok(is_null_aware_join(below)))?)
+    })?;
+    if has_limit {
+        return not_impl_err!(
+            "a distributed NOT IN with a LIMIT below ORDER BY {}: the order is lost \
+             when the join runs in one task",
+            merge.expr()
+        );
+    }
+    Ok(input.data)
 }
 
 impl DefaultDistributedPlanner {
@@ -194,7 +328,7 @@ impl DefaultDistributedPlanner {
                 vec![broadcast_left, probe],
                 ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
             )?;
-            // A null-aware join must keep the coalesce over its probe side, but
+            // A null-aware join must keep the gather over its probe side, but
             // `EnsureRequirements` removes it if it reruns over this stage at a
             // boundary above. Close the stage at the join so it cannot.
             if null_aware {
@@ -341,7 +475,17 @@ impl DefaultDistributedPlanner {
             }
         } else if let Some(repart) = execution_plan.downcast_ref::<RepartitionExec>() {
             match repart.properties().output_partitioning() {
-                Partitioning::Hash(_, _) => {
+                // A shuffle cannot merge sorted inputs, so a sort-preserving
+                // repartition cannot be planned as one.
+                Partitioning::Range(_) if repart.preserve_order() => {
+                    Err(BallistaError::NotImplemented(format!(
+                        "cannot plan {} as a shuffle: it must preserve its input's order",
+                        repart.partitioning()
+                    )))
+                }
+                // Unlike round-robin, a range repartition decides which rows
+                // each partition holds, so it cannot be dropped.
+                Partitioning::Hash(_, _) | Partitioning::Range(_) => {
                     let input = children[0].clone();
                     let input =
                         self.optimizer_ensure_requirements.optimize(input, config)?;
@@ -350,7 +494,7 @@ impl DefaultDistributedPlanner {
                         job_id,
                         self.next_stage_id(),
                         input,
-                        Some(repart.partitioning().to_owned()),
+                        Some(repart.partitioning().to_owned().try_into()?),
                         config,
                     )?;
                     let unresolved_shuffle =
@@ -359,11 +503,32 @@ impl DefaultDistributedPlanner {
                     stages.push(shuffle_writer);
                     Ok((unresolved_shuffle, stages))
                 }
-                _ => {
-                    // remove any non-hash repartition from the distributed plan
+                Partitioning::RoundRobinBatch(_)
+                | Partitioning::UnknownPartitioning(_) => {
+                    // remove any other repartition from the distributed plan
                     Ok((children[0].clone(), stages))
                 }
             }
+        } else if let Some(partition_id) =
+            execution_plan.downcast_ref::<PartitionIdRepartitionExec>()
+        {
+            let input = children[0].clone();
+            let input = self.optimizer_ensure_requirements.optimize(input, config)?;
+
+            let shuffle_writer = create_shuffle_writer_with_config(
+                job_id,
+                self.next_stage_id(),
+                input,
+                Some(ShuffleRouting::PartitionId {
+                    column: partition_id.partition_id_column(),
+                    partition_count: partition_id.partition_count(),
+                }),
+                config,
+            )?;
+            let unresolved_shuffle = create_unresolved_shuffle(shuffle_writer.as_ref());
+
+            stages.push(shuffle_writer);
+            Ok((unresolved_shuffle, stages))
         } else {
             Ok((
                 replace_children_if_necessary(execution_plan, children)?,
@@ -375,6 +540,7 @@ impl DefaultDistributedPlanner {
     /// Generate a new stage ID
     fn next_stage_id(&mut self) -> usize {
         self.next_stage_id += 1;
+        debug_assert!(!is_external_stage_id(self.next_stage_id));
         self.next_stage_id
     }
 
@@ -436,7 +602,7 @@ impl DefaultDistributedPlanner {
     }
 
     /// Lowers a null-aware anti join to the only shape supported correctly by
-    /// DataFusion's in-process hash join: collect the build side and coalesce
+    /// DataFusion's in-process hash join: collect the build side and gather
     /// the probe side so one task owns all shared null/visited state.
     fn lower_null_aware_join(
         hash_join: &HashJoinExec,
@@ -459,23 +625,10 @@ impl DefaultDistributedPlanner {
             )));
         }
 
-        // Always keep an explicit coalesce. Some scans report one output
-        // partition during planning but expand to multiple partitions when the
-        // distributed stage is built.
-        let right: Arc<dyn ExecutionPlan> = if hash_join
-            .right()
-            .downcast_ref::<CoalescePartitionsExec>()
-            .is_some()
-        {
-            hash_join.right().clone()
-        } else {
-            Arc::new(CoalescePartitionsExec::new(hash_join.right().clone()))
-        };
-
         hash_join
             .builder()
             .with_partition_mode(PartitionMode::CollectLeft)
-            .with_new_children(vec![hash_join.left().clone(), right])?
+            .with_new_children(vec![hash_join.left().clone(), gathered_probe(hash_join)])?
             .build_exec()
             .map_err(Into::into)
     }
@@ -719,27 +872,24 @@ impl DefaultDistributedPlanner {
 /// Whether a union branch can be left in the union's own stage.
 ///
 /// A branch already sitting behind a stage boundary needs nothing more, and
-/// neither does one that per-task restriction can reduce to zero partitions —
-/// that is the property the union's index arithmetic relies on. The second
-/// question is put to the real rewriter rather than to a list of operators, so
-/// it stays correct as the rewriter's handling of collapses, broadcast readers
-/// and leaf types evolves. Rewrites that happen after stage planning, which
-/// the rewriter cannot see yet, are guarded by operator type.
+/// neither does one that per-task restriction can cut to whatever share of it
+/// a task runs ([`branch_splits`]). That question is put to the real rewriter
+/// rather than to a list of operators, so it stays correct as the rewriter's
+/// handling of collapses, broadcast readers and leaf types evolves. Rewrites
+/// that happen after stage planning, which the rewriter cannot see yet, are
+/// guarded by operator type.
+///
+/// The rewriter is asked without the scheduler's resolver, so a branch over a
+/// leaf of several partitions that only a resolver can restrict, such as a
+/// scan over a source of your own, gets a stage of its own. So does a node
+/// over a shuffle of several partitions, which the planner sees before it is
+/// resolved. A branch over a one-partition leaf stays inline: only the task
+/// that owns its partition runs it, whole.
 fn can_stay_inline(plan: &Arc<dyn ExecutionPlan>) -> bool {
     if plan.is::<UnresolvedShuffleExec>() {
         return true;
     }
-    !holds_a_broadcast(plan)
-        && !holds_a_swappable_join(plan)
-        && restricts_to_nothing(plan)
-}
-
-/// Whether per-task restriction can reduce `plan` to zero partitions. An empty
-/// slice means "this task polls nothing here", so a branch that still reports a
-/// partition afterwards is one that cannot be restricted away.
-fn restricts_to_nothing(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    restrict_plan_to_partitions(plan.clone(), &[])
-        .is_ok_and(|p| p.properties().output_partitioning().partition_count() == 0)
+    !holds_a_broadcast(plan) && !holds_a_swappable_join(plan) && branch_splits(plan)
 }
 
 /// Whether `plan` contains a broadcast input or a `CollectLeft` join.
@@ -785,7 +935,7 @@ fn holds_a_swappable_join(plan: &Arc<dyn ExecutionPlan>) -> bool {
     };
     let here = inputs.is_some_and(|(left, right)| {
         right.properties().output_partitioning().partition_count() <= 1
-            && !restricts_to_nothing(left)
+            && !branch_splits(left)
     });
     here || plan.children().iter().any(|c| holds_a_swappable_join(c))
 }
@@ -967,66 +1117,24 @@ pub fn rollback_resolved_shuffles(
     Ok(replace_children_if_necessary(stage, new_children)?)
 }
 
-/// Rewrites every multi-partition [`EmptyExec`] into a round-robin [`RepartitionExec`]
-/// over a single-partition [`EmptyExec`], which is an equivalent plan whose partition
-/// count survives serialization.
-///
-/// `datafusion-proto` encodes an `EmptyExec` as its schema alone, so a multi-partition
-/// `EmptyExec` decodes on the executor with a single partition
-/// (<https://github.com/apache/datafusion/issues/23642>). A stage is sized from the
-/// scheduler-side partition count, so every task above partition 0 would then fail with
-/// `EmptyExec invalid partition N (expected less than 1)`. A `RepartitionExec` carries
-/// its partitioning on the wire, so the count arrives intact.
-///
-/// This runs at the point the stage plan is built for the wire, after all physical
-/// optimizer rules, so no later rule can collapse the rewrite.
-///
-/// Retained even though upstream #23642 preserves the partition count on the wire:
-/// the round-robin re-wrap is a defensive belt-and-suspenders that also normalises
-/// legacy plans decoded from persisted job state, so keep it until we have a
-/// migration story for those.
-fn make_empty_exec_serde_safe(
-    plan: Arc<dyn ExecutionPlan>,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    Ok(plan
-        .transform_up(|node| {
-            let Some(empty) = node.downcast_ref::<EmptyExec>() else {
-                return Ok(Transformed::no(node));
-            };
-            let partition_count =
-                empty.properties().output_partitioning().partition_count();
-            if partition_count <= 1 {
-                return Ok(Transformed::no(node));
-            }
-            let single: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(empty.schema()));
-            Ok(Transformed::yes(Arc::new(RepartitionExec::try_new(
-                single,
-                Partitioning::RoundRobinBatch(partition_count),
-            )?)))
-        })?
-        .data)
-}
-
 pub(crate) fn create_shuffle_writer_with_config(
     job_id: &JobId,
     stage_id: usize,
     plan: Arc<dyn ExecutionPlan>,
-    partitioning: Option<Partitioning>,
+    routing: Option<ShuffleRouting>,
     config: &ConfigOptions,
 ) -> Result<Arc<dyn ShuffleWriter>> {
-    let plan = make_empty_exec_serde_safe(plan)?;
-
-    // Sort-based shuffle is the only shuffle writer for hash-repartition
-    // stages. Its tuning values still come from the session config.
+    // Sort-based shuffle is the only shuffle writer for repartition stages,
+    // however they route rows. Its tuning values still come from the session
+    // config.
     let ballista_config = config
         .extensions
         .get::<BallistaConfig>()
         .cloned()
         .unwrap_or_default();
 
-    // Sort shuffle requires hash partitioning.
-    match partitioning {
-        Some(Partitioning::Hash(exprs, partition_count)) => {
+    match routing {
+        Some(routing) => {
             let sort_config = SortShuffleConfig::new(
                 true,
                 ballista_config.shuffle_sort_based_batch_size(),
@@ -1035,12 +1143,12 @@ pub(crate) fn create_shuffle_writer_with_config(
                 ballista_config.shuffle_sort_based_memory_limit_per_task_bytes(),
             );
 
-            Ok(Arc::new(SortShuffleWriterExec::try_new(
+            Ok(Arc::new(SortShuffleWriterExec::try_new_with_routing(
                 job_id.to_owned(),
                 stage_id,
                 plan,
                 "".to_owned(),
-                Partitioning::Hash(exprs, partition_count),
+                routing,
                 sort_config,
             )?))
         }
@@ -1052,20 +1160,25 @@ pub(crate) fn create_shuffle_writer_with_config(
             plan,
             "".to_owned(),
         )?)),
-        Some(other) => Err(BallistaError::General(format!(
-            "unsupported shuffle output partitioning: {other}"
-        ))),
     }
 }
 
 #[cfg(test)]
+mod range_shuffle_tests;
+
+#[cfg(test)]
 mod test {
-    use super::{can_stay_inline, holds_a_broadcast, restricts_to_nothing};
+    use super::{branch_splits, can_stay_inline, holds_a_broadcast};
     use crate::planner::{DefaultDistributedPlanner, DistributedPlanner};
+    use crate::test_utils::payload::PayloadExec;
     use crate::test_utils::{datafusion_test_context, scan_with_file_groups};
     use ballista_core::assert_plan;
     use ballista_core::error::BallistaError;
-    use ballista_core::execution_plans::{SortShuffleWriterExec, UnresolvedShuffleExec};
+    use ballista_core::execution_plans::sort_shuffle::ShuffleRouting;
+    use ballista_core::execution_plans::{
+        PartitionIdRepartitionExec, ShuffleWriter, SortShuffleWriterExec,
+        UnresolvedShuffleExec,
+    };
     use ballista_core::serde::BallistaCodec;
     use datafusion::arrow::compute::SortOptions;
 
@@ -1080,6 +1193,7 @@ mod test {
     use datafusion::physical_plan::projection::ProjectionExec;
     use datafusion::physical_plan::sorts::sort::SortExec;
     use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+    use datafusion::physical_plan::union::UnionExec;
     use datafusion::physical_plan::windows::BoundedWindowAggExec;
     use datafusion::physical_plan::{ExecutionPlan, displayable};
     use datafusion::physical_plan::{InputOrderMode, Partitioning};
@@ -1089,43 +1203,100 @@ mod test {
     use std::sync::Arc;
     use uuid::Uuid;
 
-    #[test]
-    fn multi_partition_empty_exec_is_rewritten_for_the_wire() {
-        use super::make_empty_exec_serde_safe;
-        use datafusion::arrow::datatypes::{DataType, Field, Schema};
-        use datafusion::physical_plan::empty::EmptyExec;
-
-        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
-        let plan: Arc<dyn ExecutionPlan> =
-            Arc::new(EmptyExec::new(schema).with_partitions(4));
-
-        let rewritten = make_empty_exec_serde_safe(plan).unwrap();
-
-        assert_plan!(rewritten.as_ref(), @r"
-        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-          EmptyExec
-        ");
-    }
-
-    #[test]
-    fn single_partition_empty_exec_is_left_alone() {
-        use super::make_empty_exec_serde_safe;
-        use datafusion::arrow::datatypes::{DataType, Field, Schema};
-        use datafusion::physical_plan::empty::EmptyExec;
-
-        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
-        let plan: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema));
-
-        let rewritten = make_empty_exec_serde_safe(plan).unwrap();
-
-        assert_plan!(rewritten.as_ref(), @"EmptyExec");
-    }
-
     /// A plain scan branch restricts away cleanly, so it can stay inline in
     /// the union's stage and needs no extra shuffle.
     #[test]
     fn plain_union_branch_stays_inline() {
         assert!(can_stay_inline(&scan_with_file_groups(4)));
+    }
+
+    /// A branch over an unknown leaf of several partitions gets a stage of its
+    /// own even when the leaf sits below another node, since restricting the
+    /// node restricts the leaf too.
+    #[test]
+    fn multi_partition_unknown_leaf_below_a_node_needs_its_own_stage() {
+        let branch = project_leading_columns(PayloadExec::leaf(&["p0", "p1"]), 1);
+        assert!(!can_stay_inline(&branch));
+    }
+
+    /// A node over a shuffle, such as the final aggregate of a union of
+    /// aggregates, gets a stage of its own: the planner sees the shuffle before
+    /// it is resolved, when nothing can restrict it to part of its partitions.
+    /// Over a one-partition shuffle it stays inline, since the task that owns
+    /// the partition reads the shuffle whole.
+    #[test]
+    fn node_over_an_unresolved_shuffle_stays_inline_only_over_one_partition() {
+        let over_shuffle = |partitions| {
+            let reader: Arc<dyn ExecutionPlan> = Arc::new(UnresolvedShuffleExec::new(
+                1,
+                scan_with_file_groups(1).schema(),
+                Partitioning::UnknownPartitioning(partitions),
+            ));
+            project_leading_columns(reader, 1)
+        };
+        assert_eq!(
+            [4, 1].map(|partitions| can_stay_inline(&over_shuffle(partitions))),
+            [false, true]
+        );
+    }
+
+    /// Plans `plan` into query stages with the default options.
+    fn stages_of(
+        plan: Arc<dyn ExecutionPlan>,
+    ) -> Result<Vec<Arc<dyn ShuffleWriter>>, BallistaError> {
+        DefaultDistributedPlanner::new().plan_query_stages(
+            &"job".into(),
+            plan,
+            &datafusion::config::ConfigOptions::default(),
+        )
+    }
+
+    /// A union branch over an unknown leaf of several partitions gets a stage
+    /// of its own rather than leave a task of the union's stage owning part of
+    /// it. The union's stage reads it through a shuffle, which a task can cut
+    /// to any share.
+    #[test]
+    fn union_over_a_multi_partition_unknown_leaf_gives_it_a_stage_of_its_own()
+    -> Result<(), BallistaError> {
+        let union = UnionExec::try_new(vec![
+            scan_with_file_groups(3),
+            PayloadExec::leaf(&["p0", "p1"]),
+        ])?;
+        let stages = stages_of(union)?;
+
+        assert_eq!(stages.len(), 2);
+        assert_plan!(stages[0].as_ref(), @r#"
+        ShuffleWriterExec: partitioning: UnknownPartitioning(2)
+          PayloadExec: payloads=["p0", "p1"]
+        "#);
+        assert_plan!(stages[1].as_ref(), @"
+        ShuffleWriterExec: partitioning: UnknownPartitioning(5)
+          UnionExec
+            DataSourceExec: file_groups={3 groups: [[file0.parquet], [file1.parquet], [file2.parquet]]}, projection=[a], file_type=parquet
+            UnresolvedShuffleExec: stage=1, partitioning: UnknownPartitioning(2)
+        ");
+        Ok(())
+    }
+
+    /// A union branch over a one-partition unknown leaf stays in the union's
+    /// stage: only the task that owns its partition runs it.
+    #[test]
+    fn union_over_a_one_partition_unknown_leaf_keeps_it_in_the_unions_stage()
+    -> Result<(), BallistaError> {
+        let union = UnionExec::try_new(vec![
+            scan_with_file_groups(3),
+            PayloadExec::leaf(&["p0"]),
+        ])?;
+        let stages = stages_of(union)?;
+
+        assert_eq!(stages.len(), 1);
+        assert_plan!(stages[0].as_ref(), @r#"
+        ShuffleWriterExec: partitioning: UnknownPartitioning(4)
+          UnionExec
+            DataSourceExec: file_groups={3 groups: [[file0.parquet], [file1.parquet], [file2.parquet]]}, projection=[a], file_type=parquet
+            PayloadExec: payloads=["p0"]
+        "#);
+        Ok(())
     }
 
     /// A branch already sitting behind a stage boundary needs nothing more.
@@ -1214,8 +1385,8 @@ mod test {
         .into_iter()
         .zip(swapped)
         {
-            assert!(restricts_to_nothing(&join), "{}", join.name());
-            assert!(!restricts_to_nothing(&swapped), "{}", join.name());
+            assert!(branch_splits(&join), "{}", join.name());
+            assert!(!branch_splits(&swapped), "{}", join.name());
             // Under a projection, as SQL plans it.
             let branch: Arc<dyn ExecutionPlan> = Arc::new(
                 ProjectionExec::try_new(
@@ -1455,7 +1626,7 @@ order by
 
         ShuffleWriterExec: partitioning: Hash([l_shipmode@0], 2)
           AggregateExec: mode=Partial, gby=[l_shipmode@0 as l_shipmode], aggr=[sum(CASE WHEN orders.o_orderpriority = Utf8("1-URGENT") OR orders.o_orderpriority = Utf8("2-HIGH") THEN Int64(1) ELSE Int64(0) END), sum(CASE WHEN orders.o_orderpriority != Utf8("1-URGENT") AND orders.o_orderpriority != Utf8("2-HIGH") THEN Int64(1) ELSE Int64(0) END)]
-            HashJoinExec: mode=Partitioned, join_type=Inner, on=[(l_orderkey@0, o_orderkey@0)], projection=[l_shipmode@1, o_orderpriority@3]
+            HashJoinExec: mode=Partitioned, join_type=Inner, accumulator=MinMaxLeftAccumulator, on=[(l_orderkey@0, o_orderkey@0)], projection=[l_shipmode@1, o_orderpriority@3]
               UnresolvedShuffleExec: stage=1, partitioning: Hash([l_orderkey@0], 2)
               UnresolvedShuffleExec: stage=2, partitioning: Hash([o_orderkey@0], 2)
 
@@ -1567,114 +1738,6 @@ order by
         Ok(())
     }
 
-    /// A one-partition table `small` and a two-partition table `big`, both with
-    /// a single nullable Int32 column `k`.
-    fn small_big_ctx() -> Result<datafusion::prelude::SessionContext, BallistaError> {
-        use datafusion::arrow::array::Int32Array;
-        use datafusion::arrow::datatypes::{DataType, Field, Schema};
-        use datafusion::arrow::record_batch::RecordBatch;
-        use datafusion::datasource::MemTable;
-        use datafusion::prelude::{SessionConfig, SessionContext};
-
-        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, true)]));
-        let batch = |keys: Vec<i32>| {
-            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(keys))])
-                .map_err(|e| BallistaError::General(e.to_string()))
-        };
-        // The scheduler enforces round-robin repartitioning off.
-        let ctx = SessionContext::new_with_config(
-            SessionConfig::new()
-                .with_target_partitions(2)
-                .with_round_robin_repartition(false),
-        );
-        ctx.register_batch("small", batch(vec![1, 2])?)?;
-        // Two partitions, so the probe side has something to coalesce.
-        let big = MemTable::try_new(
-            schema.clone(),
-            vec![
-                vec![batch((0..100).collect())?],
-                vec![batch((100..200).collect())?],
-            ],
-        )?;
-        ctx.register_table("big", Arc::new(big))?;
-        Ok(ctx)
-    }
-
-    #[tokio::test]
-    async fn nested_loop_join_probe_gets_one_partition_stage() -> Result<(), BallistaError>
-    {
-        let ctx = small_big_ctx()?;
-        let options = ctx.state().config().options().clone();
-
-        let plan = ctx
-            .sql("select * from small left join big on small.k < big.k")
-            .await?
-            .into_optimized_plan()?;
-        let plan = ctx.state().create_physical_plan(&plan).await?;
-        let stages = DefaultDistributedPlanner::new().plan_query_stages(
-            &Uuid::new_v4().to_string().into(),
-            plan,
-            &options,
-        )?;
-
-        assert_eq!(stages.len(), 2);
-        assert_plan!(stages[0].as_ref(), @r"
-        ShuffleWriterExec: partitioning: UnknownPartitioning(1)
-          CoalescePartitionsExec
-            DataSourceExec: partitions=2, partition_sizes=[1, 1]
-        ");
-        assert_plan!(stages[1].as_ref(), @r"
-        ShuffleWriterExec: partitioning: UnknownPartitioning(1)
-          NestedLoopJoinExec: join_type=Left, filter=k@0 < k@1
-            DataSourceExec: partitions=1, partition_sizes=[1]
-            UnresolvedShuffleExec: stage=1, partitioning: UnknownPartitioning(1)
-        ");
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn null_aware_join_keeps_its_probe_coalesce() -> Result<(), BallistaError> {
-        let ctx = small_big_ctx()?;
-        let options = ctx.state().config().options().clone();
-
-        // The aggregate cuts a stage above the join, which reruns
-        // `EnsureRequirements` over it.
-        let plan = ctx
-            .sql("select count(*) from small where k not in (select k from big)")
-            .await?
-            .into_optimized_plan()?;
-        let plan = ctx.state().create_physical_plan(&plan).await?;
-        let stages = DefaultDistributedPlanner::new().plan_query_stages(
-            &Uuid::new_v4().to_string().into(),
-            plan,
-            &options,
-        )?;
-
-        let mut null_aware_probe_partitions = vec![];
-        for stage in &stages {
-            let mut walker: Vec<Arc<dyn ExecutionPlan>> =
-                vec![stage.clone() as Arc<dyn ExecutionPlan>];
-            while let Some(node) = walker.pop() {
-                if let Some(hash_join) = node.downcast_ref::<HashJoinExec>()
-                    && hash_join.null_aware
-                {
-                    null_aware_probe_partitions.push(
-                        hash_join
-                            .right()
-                            .properties()
-                            .output_partitioning()
-                            .partition_count(),
-                    );
-                }
-                walker.extend(node.children().iter().map(|c| (*c).clone()));
-            }
-        }
-        assert_eq!(null_aware_probe_partitions, vec![1]);
-
-        Ok(())
-    }
-
     #[test]
     fn null_aware_collect_left_join_coalesces_probe_to_one_partition() {
         use datafusion::{
@@ -1752,6 +1815,53 @@ order by
         );
     }
 
+    /// A null-aware join that keeps its probe side's order reads the probe
+    /// partitions merged by that order.
+    #[test]
+    fn null_aware_join_merges_an_ordered_probe() -> Result<(), BallistaError> {
+        use datafusion::common::{JoinType, NullEquality};
+        use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+        use datafusion::physical_plan::joins::PartitionMode;
+
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new_default(Arc::new(
+            Column::new("a", 0),
+        ))])
+        .unwrap();
+        let probe = Arc::new(
+            SortExec::new(ordering.clone(), scan_with_file_groups(2))
+                .with_preserve_partitioning(true),
+        );
+        let join = Arc::new(HashJoinExec::try_new(
+            scan_with_file_groups(1),
+            probe,
+            vec![(
+                Arc::new(Column::new("a", 0)) as _,
+                Arc::new(Column::new("a", 0)) as _,
+            )],
+            None,
+            &JoinType::RightAnti,
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+            true,
+        )?);
+        let stages = stages_of(Arc::new(SortPreservingMergeExec::new(ordering, join)))?;
+
+        assert_plan!(stages[1].as_ref(), @r"
+        ShuffleWriterExec: partitioning: UnknownPartitioning(2)
+          SortExec: expr=[a@0 ASC], preserve_partitioning=[true]
+            DataSourceExec: file_groups={2 groups: [[file0.parquet], [file1.parquet]]}, projection=[a], file_type=parquet
+        ");
+        assert_plan!(stages[2].as_ref(), @r"
+        ShuffleWriterExec: partitioning: UnknownPartitioning(1)
+          HashJoinExec: mode=CollectLeft, join_type=RightAnti, accumulator=MinMaxLeftAccumulator, on=[(a@0, a@0)], null_aware
+            UnresolvedShuffleExec: stage=1, broadcast=true, upstream_partitions: 1
+            SortPreservingMergeExec: [a@0 ASC]
+              UnresolvedShuffleExec: stage=2, partitioning: UnknownPartitioning(2)
+        ");
+        Ok(())
+    }
+
     #[test]
     fn null_aware_join_rejects_known_oversized_build_side() {
         use datafusion::{
@@ -1814,17 +1924,12 @@ order by
 
         let (ctx, options) = make_broadcast_test_ctx(10 * 1024 * 1024, 1, true)?;
 
-        let df = ctx
-            .sql("select count(*) from big join small on big.k = small.k")
-            .await?;
-
-        let plan = df.into_optimized_plan()?;
-        let plan = ctx.state().create_physical_plan(&plan).await?;
-
-        let mut planner = DefaultDistributedPlanner::new();
-        let job_uuid = Uuid::new_v4();
-        let stages =
-            planner.plan_query_stages(&job_uuid.to_string().into(), plan, &options)?;
+        let stages = stages_for_sql(
+            &ctx,
+            &options,
+            "select count(*) from big join small on big.k = small.k",
+        )
+        .await?;
         for (i, stage) in stages.iter().enumerate() {
             println!("Stage {i}:\n{}", displayable(stage.as_ref()).indent(false));
         }
@@ -1863,29 +1968,24 @@ order by
         // inputs even though the small side is well under the threshold.
         let (ctx, options) = make_broadcast_test_ctx(10 * 1024 * 1024, 1, false)?;
 
-        let df = ctx
-            .sql("select count(*) from big join small on big.k = small.k")
-            .await?;
-        let plan = df.into_optimized_plan()?;
-        let plan = ctx.state().create_physical_plan(&plan).await?;
-
-        let mut planner = DefaultDistributedPlanner::new();
-        let job_uuid = Uuid::new_v4();
-        let stages =
-            planner.plan_query_stages(&job_uuid.to_string().into(), plan, &options)?;
+        let stages = stages_for_sql(
+            &ctx,
+            &options,
+            "select count(*) from big join small on big.k = small.k",
+        )
+        .await?;
 
         // Stage 0 holds the join, still a SortMergeJoinExec over sorted inputs
         // (no HashJoinExec, no broadcast UnresolvedShuffleExec).
-        assert_plan!(stages[0].as_ref(), @r"
+        assert_plan!(stages[0].as_ref(), @"
         ShuffleWriterExec: partitioning: RoundRobinBatch(2)
           AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
             RepartitionExec: partitioning=RoundRobinBatch(2), input_partitions=1
-              ProjectionExec: expr=[]
-                SortMergeJoinExec: join_type=Inner, on=[(k@0, k@0)]
-                  SortExec: expr=[k@0 ASC], preserve_partitioning=[false]
-                    DataSourceExec: partitions=1, partition_sizes=[1]
-                  SortExec: expr=[k@0 ASC], preserve_partitioning=[false]
-                    DataSourceExec: partitions=1, partition_sizes=[1]
+              SortMergeJoinExec: join_type=Inner, on=[(k@0, k@0)], projection=[]
+                SortExec: expr=[k@0 ASC], preserve_partitioning=[false]
+                  DataSourceExec: partitions=1, partition_sizes=[1]
+                SortExec: expr=[k@0 ASC], preserve_partitioning=[false]
+                  DataSourceExec: partitions=1, partition_sizes=[1]
         ");
 
         Ok(())
@@ -1898,17 +1998,12 @@ order by
 
         let (ctx, options) = make_broadcast_test_ctx(0, 1, true)?;
 
-        let df = ctx
-            .sql("select count(*) from big join small on big.k = small.k")
-            .await?;
-
-        let plan = df.into_optimized_plan()?;
-        let plan = ctx.state().create_physical_plan(&plan).await?;
-
-        let mut planner = DefaultDistributedPlanner::new();
-        let job_uuid = Uuid::new_v4();
-        let stages =
-            planner.plan_query_stages(&job_uuid.to_string().into(), plan, &options)?;
+        let stages = stages_for_sql(
+            &ctx,
+            &options,
+            "select count(*) from big join small on big.k = small.k",
+        )
+        .await?;
 
         for stage in &stages {
             let mut walker: Vec<Arc<dyn ExecutionPlan>> =
@@ -1958,16 +2053,7 @@ order by
 
         for sql in sqls {
             let (ctx, options) = make_broadcast_test_ctx(10 * 1024 * 1024, 1, true)?;
-            let plan = ctx.sql(sql).await?.into_optimized_plan()?;
-            let plan = ctx.state().create_physical_plan(&plan).await?;
-
-            let mut planner = DefaultDistributedPlanner::new();
-            let job_uuid = Uuid::new_v4();
-            let stages = planner.plan_query_stages(
-                &job_uuid.to_string().into(),
-                plan,
-                &options,
-            )?;
+            let stages = stages_for_sql(&ctx, &options, sql).await?;
 
             for stage in &stages {
                 let mut walker: Vec<Arc<dyn ExecutionPlan>> =
@@ -2046,16 +2132,12 @@ order by
         ctx.register_batch("small", small_batch)?;
         let options = ctx.state().config().options().clone();
 
-        let plan = ctx
-            .sql("select * from small left join big on small.k = big.k")
-            .await?
-            .into_optimized_plan()?;
-        let plan = ctx.state().create_physical_plan(&plan).await?;
-
-        let mut planner = DefaultDistributedPlanner::new();
-        let job_uuid = Uuid::new_v4();
-        let stages =
-            planner.plan_query_stages(&job_uuid.to_string().into(), plan, &options)?;
+        let stages = stages_for_sql(
+            &ctx,
+            &options,
+            "select * from small left join big on small.k = big.k",
+        )
+        .await?;
 
         for stage in &stages {
             let mut walker: Vec<Arc<dyn ExecutionPlan>> =
@@ -2134,16 +2216,12 @@ order by
         ctx.register_batch("small", small_batch)?;
         let options = ctx.state().config().options().clone();
 
-        let plan = ctx
-            .sql("select * from big join small on big.k = small.k")
-            .await?
-            .into_optimized_plan()?;
-        let plan = ctx.state().create_physical_plan(&plan).await?;
-
-        let mut planner = DefaultDistributedPlanner::new();
-        let job_uuid = Uuid::new_v4();
-        let stages =
-            planner.plan_query_stages(&job_uuid.to_string().into(), plan, &options)?;
+        let stages = stages_for_sql(
+            &ctx,
+            &options,
+            "select * from big join small on big.k = small.k",
+        )
+        .await?;
 
         let mut modes = vec![];
         for stage in &stages {
@@ -2195,16 +2273,12 @@ order by
 
         let (ctx, options) = make_broadcast_test_ctx(10 * 1024 * 1024, 1, true)?;
 
-        let df = ctx
-            .sql("select * from small left join big on small.k = big.k")
-            .await?;
-        let plan = df.into_optimized_plan()?;
-        let plan = ctx.state().create_physical_plan(&plan).await?;
-
-        let mut planner = DefaultDistributedPlanner::new();
-        let job_uuid = Uuid::new_v4();
-        let stages =
-            planner.plan_query_stages(&job_uuid.to_string().into(), plan, &options)?;
+        let stages = stages_for_sql(
+            &ctx,
+            &options,
+            "select * from small left join big on small.k = big.k",
+        )
+        .await?;
 
         for stage in &stages {
             let mut walker: Vec<Arc<dyn ExecutionPlan>> =
@@ -2240,16 +2314,12 @@ order by
 
         let (ctx, options) = make_broadcast_test_ctx(10 * 1024 * 1024, 1, false)?;
 
-        let df = ctx
-            .sql("select count(*) from big join small on big.k = small.k")
-            .await?;
-        let plan = df.into_optimized_plan()?;
-        let plan = ctx.state().create_physical_plan(&plan).await?;
-
-        let mut planner = DefaultDistributedPlanner::new();
-        let job_uuid = Uuid::new_v4();
-        let stages =
-            planner.plan_query_stages(&job_uuid.to_string().into(), plan, &options)?;
+        let stages = stages_for_sql(
+            &ctx,
+            &options,
+            "select count(*) from big join small on big.k = small.k",
+        )
+        .await?;
 
         for stage in &stages {
             let mut walker: Vec<Arc<dyn ExecutionPlan>> =
@@ -2284,17 +2354,12 @@ order by
         // upstream_partition_count = 3.
         let (ctx, options) = make_broadcast_test_ctx(10 * 1024 * 1024 * 1024, 3, true)?;
 
-        let df = ctx
-            .sql("select count(*) from big join small on big.k = small.k")
-            .await?;
-
-        let plan = df.into_optimized_plan()?;
-        let plan = ctx.state().create_physical_plan(&plan).await?;
-
-        let mut planner = DefaultDistributedPlanner::new();
-        let job_uuid = Uuid::new_v4();
-        let stages =
-            planner.plan_query_stages(&job_uuid.to_string().into(), plan, &options)?;
+        let stages = stages_for_sql(
+            &ctx,
+            &options,
+            "select count(*) from big join small on big.k = small.k",
+        )
+        .await?;
         for (i, stage) in stages.iter().enumerate() {
             println!("Stage {i}:\n{}", displayable(stage.as_ref()).indent(false));
         }
@@ -2325,8 +2390,7 @@ order by
     {
         use ballista_core::execution_plans::ShuffleReaderExec;
         use ballista_core::serde::scheduler::{
-            ExecutorMetadata, ExecutorOperatingSystemSpecification,
-            ExecutorSpecification, PartitionId, PartitionLocation, PartitionStats,
+            ExecutorEndpoint, PartitionId, PartitionLocation, PartitionStats,
         };
         use datafusion::arrow::datatypes::{DataType, Field, Schema};
 
@@ -2342,14 +2406,11 @@ order by
                 stage_id: 42,
                 partition_id,
             },
-            executor_meta: ExecutorMetadata {
+            executor_meta: Arc::new(ExecutorEndpoint {
                 id: format!("exec-{partition_id}"),
                 host: "localhost".to_string(),
                 port: 50050,
-                grpc_port: 50051,
-                specification: ExecutorSpecification::default().with_vcores(1),
-                os_info: ExecutorOperatingSystemSpecification::default(),
-            },
+            }),
             partition_stats: PartitionStats::new(Some(10), None, Some(1)),
             path: String::default(),
             file_id: None,
@@ -2617,6 +2678,111 @@ order by
         Ok(())
     }
 
+    /// A one-partition table `small` and a two-partition table `big`, both with
+    /// a single nullable Int32 column `k`.
+    fn small_big_ctx() -> Result<datafusion::prelude::SessionContext, BallistaError> {
+        use datafusion::arrow::array::Int32Array;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::datasource::MemTable;
+        use datafusion::prelude::{SessionConfig, SessionContext};
+
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, true)]));
+        let batch = |keys: Vec<i32>| {
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(keys))])
+                .map_err(|e| BallistaError::General(e.to_string()))
+        };
+        // The scheduler enforces round-robin repartitioning off.
+        let ctx = SessionContext::new_with_config(
+            SessionConfig::new()
+                .with_target_partitions(2)
+                .with_round_robin_repartition(false),
+        );
+        ctx.register_batch("small", batch(vec![1, 2])?)?;
+        // Two partitions, so the probe side has something to coalesce.
+        let big = MemTable::try_new(
+            schema.clone(),
+            vec![
+                vec![batch((0..100).collect())?],
+                vec![batch((100..200).collect())?],
+            ],
+        )?;
+        ctx.register_table("big", Arc::new(big))?;
+        Ok(ctx)
+    }
+
+    #[tokio::test]
+    async fn nested_loop_join_probe_gets_one_partition_stage() -> Result<(), BallistaError>
+    {
+        let ctx = small_big_ctx()?;
+        let options = ctx.state().config().options().clone();
+
+        let stages = stages_for_sql(
+            &ctx,
+            &options,
+            "select * from small left join big on small.k < big.k",
+        )
+        .await?;
+
+        assert_eq!(stages.len(), 2);
+        assert_plan!(stages[0].as_ref(), @r"
+        ShuffleWriterExec: partitioning: UnknownPartitioning(1)
+          CoalescePartitionsExec
+            DataSourceExec: partitions=2, partition_sizes=[1, 1]
+        ");
+        assert_plan!(stages[1].as_ref(), @r"
+        ShuffleWriterExec: partitioning: UnknownPartitioning(1)
+          NestedLoopJoinExec: join_type=Left, filter=k@0 < k@1
+            DataSourceExec: partitions=1, partition_sizes=[1]
+            UnresolvedShuffleExec: stage=1, partitioning: UnknownPartitioning(1)
+        ");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn null_aware_join_keeps_its_probe_coalesce() -> Result<(), BallistaError> {
+        let ctx = small_big_ctx()?;
+        let options = ctx.state().config().options().clone();
+
+        // The aggregate cuts a stage above the join, which reruns
+        // `EnsureRequirements` over it.
+        let stages = stages_for_sql(
+            &ctx,
+            &options,
+            "select count(*) from small where k not in (select k from big)",
+        )
+        .await?;
+
+        assert_eq!(stages.len(), 5);
+        assert_plan!(stages[2].as_ref(), @r"
+        ShuffleWriterExec: partitioning: UnknownPartitioning(1)
+          HashJoinExec: mode=CollectLeft, join_type=LeftAnti, accumulator=MinMaxLeftAccumulator, on=[(k@0, k@0)], projection=[], null_aware
+            UnresolvedShuffleExec: stage=1, broadcast=true, upstream_partitions: 1
+            CoalescePartitionsExec
+              UnresolvedShuffleExec: stage=2, partitioning: UnknownPartitioning(2)
+        ");
+
+        Ok(())
+    }
+
+    /// Plans `sql` on `ctx` and splits the physical plan into query stages.
+    async fn stages_for_sql(
+        ctx: &datafusion::prelude::SessionContext,
+        options: &datafusion::config::ConfigOptions,
+        sql: &str,
+    ) -> Result<Vec<Arc<dyn ShuffleWriter>>, BallistaError> {
+        let plan = ctx.sql(sql).await?.into_optimized_plan()?;
+        let plan = ctx.state().create_physical_plan(&plan).await?;
+
+        let job_uuid = Uuid::new_v4();
+        DefaultDistributedPlanner::new().plan_query_stages(
+            &job_uuid.to_string().into(),
+            plan,
+            options,
+        )
+    }
+
     fn make_broadcast_test_ctx(
         threshold_bytes: usize,
         small_partitions: usize,
@@ -2695,7 +2861,172 @@ order by
         Ok((ctx, (*options).clone()))
     }
 
-    fn roundtrip_operator(
+    /// `(v: Int64, pid: Int32)` over two input partitions, `pid` being the id a
+    /// client would have computed.
+    fn partition_id_source() -> Arc<dyn ExecutionPlan> {
+        use datafusion::arrow::array::{Int32Array, Int64Array};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::datasource::memory::MemorySourceConfig;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("v", DataType::Int64, false),
+            Field::new("pid", DataType::Int32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![10, 20, 30])),
+                Arc::new(Int32Array::from(vec![0, 1, 2])),
+            ],
+        )
+        .unwrap();
+        MemorySourceConfig::try_new_exec(
+            &[vec![batch.clone()], vec![batch]],
+            schema,
+            None,
+        )
+        .unwrap()
+    }
+
+    /// Stands in for whatever consumes a shuffle: selects the first `n` columns.
+    fn project_leading_columns(
+        input: Arc<dyn ExecutionPlan>,
+        n: usize,
+    ) -> Arc<dyn ExecutionPlan> {
+        use datafusion::physical_plan::projection::ProjectionExpr;
+
+        let schema = input.schema();
+        let exprs: Vec<ProjectionExpr> = schema
+            .fields()
+            .iter()
+            .take(n)
+            .enumerate()
+            .map(|(i, f)| {
+                ProjectionExpr::new(Arc::new(Column::new(f.name(), i)), f.name().clone())
+            })
+            .collect();
+        Arc::new(ProjectionExec::try_new(exprs, input).unwrap())
+    }
+
+    #[test]
+    fn partition_id_repartition_ends_its_stage_in_a_partition_id_writer()
+    -> Result<(), BallistaError> {
+        let marker = Arc::new(PartitionIdRepartitionExec::try_new(
+            partition_id_source(),
+            1,
+            4,
+        )?);
+        let plan = project_leading_columns(marker, 1);
+
+        let mut planner = DefaultDistributedPlanner::new();
+        let stages = planner.plan_query_stages(
+            &"job".into(),
+            plan,
+            &datafusion::config::ConfigOptions::default(),
+        )?;
+
+        // One stage for what is below the boundary, one for what reads it.
+        assert_eq!(stages.len(), 2);
+
+        // The shuffle's schema has no id column, and neither does what reads it.
+        let written: Vec<_> = stages[0]
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect();
+        assert_eq!(written, ["v"]);
+
+        assert_plan!(stages[0].as_ref(), @r"
+        SortShuffleWriterExec: partitioning=UnknownPartitioning(4), partition_id_column=pid@1
+          DataSourceExec: partitions=2, partition_sizes=[1, 1]
+        ");
+        assert_plan!(stages[1].as_ref(), @r"
+        ShuffleWriterExec: partitioning: UnknownPartitioning(4)
+          ProjectionExec: expr=[v@0 as v]
+            UnresolvedShuffleExec: stage=1, partitioning: UnknownPartitioning(4)
+        ");
+        Ok(())
+    }
+
+    /// Consecutive markers become separate stages, each fed by the one before.
+    #[test]
+    fn partition_id_repartitions_stack_into_separate_stages() -> Result<(), BallistaError>
+    {
+        use datafusion::physical_plan::projection::ProjectionExpr;
+
+        let first = Arc::new(PartitionIdRepartitionExec::try_new(
+            partition_id_source(),
+            1,
+            4,
+        )?);
+        // The consumer of the first shuffle computes a second id for the next.
+        let widened: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
+            vec![
+                ProjectionExpr::new(Arc::new(Column::new("v", 0)), "v".to_string()),
+                ProjectionExpr::new(Arc::new(Column::new("v", 0)), "pid2".to_string()),
+            ],
+            first,
+        )?);
+        let second = Arc::new(PartitionIdRepartitionExec::try_new(widened, 1, 3)?);
+
+        let mut planner = DefaultDistributedPlanner::new();
+        let stages = planner.plan_query_stages(
+            &"job".into(),
+            second,
+            &datafusion::config::ConfigOptions::default(),
+        )?;
+
+        // first shuffle, second shuffle, and the final stage reading the second.
+        assert_eq!(stages.len(), 3);
+        assert_plan!(stages[0].as_ref(), @r"
+        SortShuffleWriterExec: partitioning=UnknownPartitioning(4), partition_id_column=pid@1
+          DataSourceExec: partitions=2, partition_sizes=[1, 1]
+        ");
+        assert_plan!(stages[1].as_ref(), @r"
+        SortShuffleWriterExec: partitioning=UnknownPartitioning(3), partition_id_column=pid2@1
+          ProjectionExec: expr=[v@0 as v, v@0 as pid2]
+            UnresolvedShuffleExec: stage=1, partitioning: UnknownPartitioning(4)
+        ");
+        Ok(())
+    }
+
+    /// A client submitting over gRPC encodes the plan with the physical extension
+    /// codec and the scheduler decodes it before planning. The marker must plan
+    /// the same after that round trip.
+    #[tokio::test]
+    async fn partition_id_repartition_plans_the_same_after_submission()
+    -> Result<(), BallistaError> {
+        let marker = Arc::new(PartitionIdRepartitionExec::try_new(
+            partition_id_source(),
+            1,
+            4,
+        )?);
+        let plan = project_leading_columns(marker, 1);
+        let ctx = datafusion::prelude::SessionContext::new();
+
+        let submitted = roundtrip_operator(&ctx.task_ctx(), plan)?;
+
+        let mut planner = DefaultDistributedPlanner::new();
+        let stages = planner.plan_query_stages(
+            &"job".into(),
+            submitted,
+            &datafusion::config::ConfigOptions::default(),
+        )?;
+        assert_eq!(stages.len(), 2);
+        let writer = downcast_exec!(stages[0], SortShuffleWriterExec);
+        assert_eq!(
+            writer.routing(),
+            &ShuffleRouting::PartitionId {
+                column: 1,
+                partition_count: 4
+            }
+        );
+        Ok(())
+    }
+
+    pub(super) fn roundtrip_operator(
         ctx: &TaskContext,
         plan: Arc<dyn ExecutionPlan>,
     ) -> Result<Arc<dyn ExecutionPlan>, BallistaError> {

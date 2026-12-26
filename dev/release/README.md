@@ -26,12 +26,15 @@ incrementally make updates that are required due to changes in DataFusion rather
 to do when the next official release is available.
 
 When there is a new official release of DataFusion, we update the `main` branch to point to that, update the version
-number, and create a new release branch, such as `branch-0.11`. Once this branch is created, we switch the `main` branch
+number, and create a new release branch, such as `branch-56`. Once this branch is created, we switch the `main` branch
 back to using GitHub dependencies. The release activity (such as generating the changelog) can then happen on the
 release branch without blocking ongoing development in the `main` branch.
 
-We can cherry-pick commits from the `main` branch into `branch-0.11` as needed and then create new patch releases
-from that branch.
+The release branch then stays open for further releases until the next major version. Fixes and backward-compatible
+features are cherry-picked from `main` into the branch and released as minor releases, such as `55.1.0`, or as patch
+releases, such as `55.1.1`, when they are only fixes. Users then do not have to wait for the next DataFusion release.
+[Versioning and Compatibility](../../docs/source/user-guide/versioning.md) describes which changes can be released this
+way, and [Releasing from an existing release branch](#releasing-from-an-existing-release-branch) describes the process.
 
 This document covers the release of the Rust crates. The Python client in `python/` depends on
 [datafusion-python](https://github.com/apache/datafusion-python), which usually publishes a new major version some
@@ -48,7 +51,7 @@ Although some tasks can only be performed by a PMC member, many tasks can be per
 | ---------------------------------------------------------------- | ------------- |
 | Create PRs against main branch to update DataFusion dependencies | None          |
 | Create PRs against main branch to update Ballista version        | None          |
-| Create release branch (e.g. branch-0.11)                         | Committer     |
+| Create release branch (e.g. branch-56)                           | Committer     |
 | Create PRs against release branch with CHANGELOG                 | None          |
 | Create PRs against release branch with cherry-picked commits     | None          |
 | Create release candidate tag                                     | Committer     |
@@ -81,17 +84,65 @@ Although some tasks can only be performed by a PMC member, many tasks can be per
 
 ### Preparing the `main` Branch
 
+This section is for major releases. For a minor or patch release, skip to
+[Releasing from an existing release branch](#releasing-from-an-existing-release-branch).
+
 Before creating a new release:
 
-- We need to ensure that the main branch does not have any GitHub dependencies
+- We need to ensure that the main branch does not have any GitHub dependencies. If `main` tracked a DataFusion
+  release candidate or branch, move the DataFusion crates in `[workspace.dependencies]` of the root `Cargo.toml` to the
+  released versions on crates.io, then run `dev/update_datafusion_proto.py` to re-sync the vendored proto files
+  (CI checks them with `ci/scripts/rust_proto_check.sh`). Leave `python/` on its current DataFusion release; it moves
+  to the new one as part of the [Python client release](../../python/dev/release/README.md).
 - a PR should be created and merged to update the major version number of the project. There is a script to automate
-  updating the version number: `./dev/update_ballista_versions.py 0.11.0`. The script does not change `python/`,
+  updating the version number: `./dev/update_ballista_versions.py 56.0.0`. The script does not change `python/`,
   which is versioned as part of the [Python client release](../../python/dev/release/README.md)
+- In the same PR, or a separate one, prepare the docs for the release: delete the "has not been released yet" note
+  at the top of `docs/source/upgrading/<version>.md`, and check that every change since the previous major release
+  that needs action from users (a removed feature, a changed public API, a new protocol version) has an entry there
 - Add the new release branch to `github.protected_branches` in `.asf.yaml` so that it requires an approving review
-- A new release branch should be created, such as `branch-0.11`
+- A new release branch should be created, such as `branch-56`
 
 Once the release branch has been created, the `main` branch can immediately go back to depending on DataFusion with a
 GitHub dependency.
+
+### Releasing from an existing release branch
+
+A minor or patch release, such as `55.1.0`, is made from the existing release branch, `branch-55`, instead of a new
+one, and `main` does not need to be prepared. See
+[Versioning and Compatibility](../../docs/source/user-guide/versioning.md) for which changes can go into such a
+release.
+
+1. **Backport changes as they merge.** Contributors cherry-pick fixes and backward-compatible features from `main`
+   onto the release branch, as described in the
+   [development guide](../../docs/source/contributors-guide/development.md#backporting-to-a-release-branch), so that
+   the branch is always close to releasable.
+2. **Propose the release** on dev@datafusion.apache.org when the branch has changes worth shipping. About once a
+   month is a reasonable target. Every release needs a vote, so prefer one release with several changes to several
+   releases with one change each.
+3. **Check the branch** against the previous release, for example `55.0.0`:
+   - `BALLISTA_PROTOCOL_VERSION` in `ballista/core/src/lib.rs` must be unchanged.
+   - No PR merged to the branch may carry the `api-change` label. This should list nothing:
+     `gh pr list --repo apache/datafusion-ballista --base branch-55 --state merged --label api-change`
+   - Check each PR merged to the branch that carries the `proto-change` label against the rules in
+     [Versioning and Compatibility](../../docs/source/user-guide/versioning.md). This lists them:
+     `gh pr list --repo apache/datafusion-ballista --base branch-55 --state merged --label proto-change`
+   - `docs/source/upgrading/` has no new entries. A change that needs an upgrade note cannot be released in a
+     minor release.
+4. **Bump the version** in a PR against the release branch with `./dev/update_ballista_versions.py 55.1.0`. If there
+   is a newer DataFusion release of the same major version, also update `Cargo.lock` to it, for example with
+   `cargo update`, and run `dev/update_datafusion_proto.py` to re-sync the vendored proto files. Do not pin the patch
+   version in `Cargo.toml`, and leave `python/Cargo.lock` alone: the Python client moves to a new DataFusion release
+   only when datafusion-python supports it.
+5. **Generate the changelog** as described in [Change Log](#change-log), with the previous release as the first
+   argument: `./dev/release/generate-changelog.py 55.0.0 HEAD 55.1.0 > docs/source/changelog/55.1.0.md`. Send the PR
+   to the release branch, then add the same file and the `index.md` entry to `main` in a separate PR so that the docs
+   site lists the release.
+6. **Continue with [Prepare release candidate artifacts](#prepare-release-candidate-artifacts)** using the new
+   version. The remaining steps are the same as for a major release.
+
+The Python client does not have to be released with every minor release. When it has changes to ship, release it from
+the same branch, see its [release process](../../python/dev/release/README.md).
 
 ### Change Log
 
@@ -114,8 +165,8 @@ tag and the new release tag (or `HEAD`):
 
 ```bash
 GITHUB_TOKEN=<TOKEN> ./dev/release/generate-changelog.py \
-    52.0.0 HEAD 53.0.0 \
-    > docs/source/changelog/53.0.0.md
+    55.0.0 HEAD 56.0.0 \
+    > docs/source/changelog/56.0.0.md
 ```
 
 The script writes a fully-formed file: ASF header, version title, commit /
@@ -127,14 +178,14 @@ top of `docs/source/changelog/index.md`:
 ```{toctree}
 :maxdepth: 1
 
-53.0.0
-52.0.0
+56.0.0
+55.0.0
 ...
 ```
 ````
 
 Send a PR with the new file and the updated index to the release branch
-(e.g. `branch-53`). If new commits land in the release branch before
+(e.g. `branch-56`). If new commits land in the release branch before
 merge, rerun the generator to refresh the file.
 
 ## Prepare release candidate artifacts
@@ -153,7 +204,7 @@ Pick numbers in sequential order, with `0` for `rc0`, `1` for `rc1`, etc.
 While the official release artifacts are signed tarballs and zip files, we also
 tag the commit it was created for convenience and code archaeology.
 
-Using a string such as `0.11.0` as the `<version>`, create and push the tag by running these commands:
+Using a string such as `56.0.0` as the `<version>`, create and push the tag by running these commands:
 
 ```shell
 git tag <version>-rc<rc>
@@ -188,7 +239,7 @@ svn commit KEYS -m "Add key for John Doe"
 Run `create-tarball.sh` with the `<version>` tag and `<rc>` and you found in previous steps:
 
 ```shell
-./dev/release/create-tarball.sh 0.11.0 1
+./dev/release/create-tarball.sh 56.0.0 1
 ```
 
 The `create-tarball.sh` script
@@ -210,10 +261,33 @@ For the release to become "official" it needs at least three PMC members to vote
 
 ### Verifying Release Candidates
 
-The `dev/release/verify-release-candidate.sh` is a script in this repository that can assist in the verification process. It downloads the source tarball from the ASF dev SVN, verifies the GPG signature and checksums, and builds the Rust workspace. Run it like:
+The `dev/release/verify-release-candidate.sh` is a script in this repository that can assist in the verification process. It downloads the source tarball from the ASF dev SVN, verifies the GPG signature and checksums, and builds and tests the Rust workspace.
+
+Before running verification on macOS or Linux, check the shell's soft and hard limits for open file descriptors.
+A soft limit of `2048` was reported to allow verification to pass during the 55.0.0 RC1 vote; use this as a
+recommended starting point, not a measured minimum or a guarantee that all tests will pass.
+In Bash or Zsh, raise only a lower soft limit, preserving higher or unlimited limits and the existing hard limit:
+
+```shell
+ulimit -Sn # Current soft limit
+ulimit -Hn # Current hard limit
+if [ "$(ulimit -Hn)" != "unlimited" ] && [ "$(ulimit -Hn)" -lt 2048 ]; then
+  echo "Hard limit is below 2048; use an environment with a sufficient hard limit." >&2
+elif [ "$(ulimit -Sn)" != "unlimited" ] && [ "$(ulimit -Sn)" -lt 2048 ]; then
+  ulimit -Sn 2048
+fi
+ulimit -Sn # Confirm the effective soft limit
+```
+
+The soft limit cannot exceed the hard limit. If the hard limit is below `2048`, or setting the soft limit fails,
+use a verification environment with a sufficient hard limit before continuing.
+Run the verification script (or manual verification tests) from this same shell so its child processes inherit
+the limit. Setting it in a separate terminal or a child shell does not update the shell used for verification.
+
+Then run the script with the candidate's version and RC number, for example:
 
 ```
-./dev/release/verify-release-candidate.sh 0.11.0 0
+./dev/release/verify-release-candidate.sh 56.0.0 0
 ```
 
 #### If the release is not approved
@@ -232,7 +306,7 @@ https://dist.apache.org/repos/dist/release/datafusion/datafusion-ballista-0.8.0/
 the `release-tarball.sh` script:
 
 ```shell
-./dev/release/release-tarball.sh 0.11.0 1
+./dev/release/release-tarball.sh 56.0.0 1
 ```
 
 Congratulations! The release is now official!
@@ -242,9 +316,9 @@ Congratulations! The release is now official!
 Tag the same release candidate commit with the final release tag
 
 ```
-git checkout 0.11.0-rc1
-git tag 0.11.0
-git push apache 0.11.0
+git checkout 56.0.0-rc1
+git tag 56.0.0
+git push apache 56.0.0
 ```
 
 ### Publish on Crates.io
@@ -266,7 +340,9 @@ of the following crates:
 - [ballista-core](https://crates.io/crates/ballista-core)
 - [ballista-executor](https://crates.io/crates/ballista-executor)
 - [ballista-api-types](https://crates.io/crates/ballista-api-types)
+- [ballista-flight-sql](https://crates.io/crates/ballista-flight-sql)
 - [ballista-history](https://crates.io/crates/ballista-history)
+- [ballista-result-service](https://crates.io/crates/ballista-result-service)
 - [ballista-scheduler](https://crates.io/crates/ballista-scheduler)
 
 Download and unpack the official release tarball
@@ -285,8 +361,10 @@ dot -Tsvg dev/release/crate-deps.dot > dev/release/crate-deps.svg
 
 ```shell
 (cd ballista/core && cargo publish)
+(cd ballista/result-service && cargo publish)
 (cd ballista/executor && cargo publish)
 (cd ballista/api-types && cargo publish)
+(cd ballista/flight-sql && cargo publish)
 (cd ballista/history && cargo publish)
 (cd ballista/scheduler && cargo publish)
 (cd ballista/client && cargo publish)
@@ -295,15 +373,20 @@ dot -Tsvg dev/release/crate-deps.dot > dev/release/crate-deps.svg
 
 ### Publish Docker Images
 
-Pushing an RC tag such as `55.0.0-rc1` publishes the standalone, executor, and
-scheduler images with that exact tag. It does not update `latest`, because the
-candidate has not passed the ASF vote yet.
+Pushing an RC tag such as `55.0.0-rc1` publishes the standalone, executor,
+scheduler, and result service images with that exact tag. It does not update
+`latest`, because the candidate has not passed the ASF vote yet.
 
 After the vote passes, pushing the final tag such as `55.0.0` publishes that
 version and updates `latest`. The separately released `python-*` tags do not
 trigger Docker publishing.
 
-Images can be found at [https://github.com/apache/datafusion-ballista/pkgs/container/datafusion-ballista-standalone](https://github.com/apache/datafusion-ballista/pkgs/container/datafusion-ballista-standalone)
+The published images are:
+
+- [`ghcr.io/apache/datafusion-ballista-standalone`](https://github.com/apache/datafusion-ballista/pkgs/container/datafusion-ballista-standalone)
+- [`ghcr.io/apache/datafusion-ballista-scheduler`](https://github.com/apache/datafusion-ballista/pkgs/container/datafusion-ballista-scheduler)
+- [`ghcr.io/apache/datafusion-ballista-executor`](https://github.com/apache/datafusion-ballista/pkgs/container/datafusion-ballista-executor)
+- [`ghcr.io/apache/datafusion-ballista-result-service`](https://github.com/apache/datafusion-ballista/pkgs/container/datafusion-ballista-result-service)
 
 ### Call the vote
 
@@ -371,8 +454,8 @@ with a copy of the previous release announcement.
 Run the following commands to get the number of commits and number of unique contributors for inclusion in the blog post.
 
 ```bash
-git log --pretty=oneline 0.10.0..0.11.0 ballista ballista-cli examples | wc -l
-git shortlog -sn 0.10.0..0.11.0 ballista ballista-cli examples | wc -l
+git log --pretty=oneline 55.0.0..56.0.0 ballista ballista-cli examples | wc -l
+git shortlog -sn 55.0.0..56.0.0 ballista ballista-cli examples | wc -l
 ```
 
 Once there is consensus on the contents of the post, create a PR to add a blog post to the

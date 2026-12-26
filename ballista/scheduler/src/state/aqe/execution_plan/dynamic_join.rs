@@ -33,8 +33,8 @@ use datafusion::{
         DisplayAs, DisplayFormatType, Distribution, ExecutionPlan,
         ExecutionPlanProperties, PlanProperties, apply_expression_roots,
         joins::{
-            HashJoinExec, HashJoinExecBuilder, JoinOn, PartitionMode, SortMergeJoinExec,
-            utils::JoinFilter,
+            CrossJoinExec, HashJoinExec, HashJoinExecBuilder, JoinOn, NestedLoopJoinExec,
+            PartitionMode, SortMergeJoinExec, SymmetricHashJoinExec, utils::JoinFilter,
         },
     },
 };
@@ -119,7 +119,11 @@ impl ExecutionPlan for DynamicJoinSelectionExec {
             join_type: self.join_type,
             projection: self.projection.clone(),
             null_equality: self.null_equality,
-            properties: Arc::clone(&self.properties),
+            properties: undecided_properties(
+                &self.properties,
+                &children[0],
+                &children[1],
+            ),
             selection_state: self.selection_state.clone(),
             null_aware: self.null_aware,
             plan_id: self.plan_id,
@@ -373,6 +377,26 @@ impl DynamicJoinSelectionExec {
         };
 
         let action = match (&selection_state, partition_mode) {
+            // A row estimate taken through a join that has not run yet has no
+            // upper bound, so it is no basis for a broadcast. Measure the build
+            // side first and decide on its real size; without staging, fall
+            // back to shuffling both sides.
+            (JoinInputState::Unknown, PartitionMode::CollectLeft)
+                if !self.null_aware && size_estimated_through_join(build_side) =>
+            {
+                if bc.stage_build_side_enabled()
+                    && !self.left.is::<ExchangeExec>()
+                    && !self.right.is::<ExchangeExec>()
+                {
+                    Ok(JoinSelectionAction::StageBuildSide {
+                        build_is_right: swap_inputs,
+                    })
+                } else {
+                    Ok(JoinSelectionAction::Repartition(Arc::new(
+                        self.to_partitioned(),
+                    )))
+                }
+            }
             (JoinInputState::Unknown, PartitionMode::CollectLeft) => self
                 .to_hash_join(PartitionMode::CollectLeft)
                 .map(JoinSelectionAction::CollectLeft),
@@ -462,7 +486,7 @@ impl DynamicJoinSelectionExec {
         &self,
         partition_mode: PartitionMode,
     ) -> Result<Arc<HashJoinExec>> {
-        let hash_join_exec = HashJoinExecBuilder::new(
+        let hash_join_exec = <HashJoinExecBuilder>::new(
             self.left.clone(),
             self.right.clone(),
             self.on.clone(),
@@ -479,9 +503,8 @@ impl DynamicJoinSelectionExec {
     }
 
     pub fn to_sort_merge_join(&self) -> Result<Arc<SortMergeJoinExec>> {
-        //let null_equals_null = self.null_equality == NullEquality::NullEqualsNull;
         let sort_options = vec![SortOptions::default(); self.on.len()];
-        Ok(Arc::new(SortMergeJoinExec::try_new(
+        let join = SortMergeJoinExec::try_new(
             Arc::clone(&self.left),
             Arc::clone(&self.right),
             self.on.clone(),
@@ -489,7 +512,9 @@ impl DynamicJoinSelectionExec {
             self.join_type,
             sort_options,
             self.null_equality,
-        )?))
+        )?
+        .with_projection(self.projection.clone())?;
+        Ok(Arc::new(join))
     }
     // this method has been taken from datafusion
     // join selection optimizer rule
@@ -580,7 +605,11 @@ impl DynamicJoinSelectionExec {
             join_type: *hash_join.join_type(),
             projection: hash_join.projection.as_deref().map(|p| p.to_vec()),
             null_equality: hash_join.null_equality,
-            properties: Arc::clone(hash_join.properties()),
+            properties: undecided_properties(
+                hash_join.properties(),
+                hash_join.left(),
+                hash_join.right(),
+            ),
             selection_state: JoinInputState::Unknown,
             null_aware: hash_join.null_aware,
             plan_id,
@@ -624,14 +653,49 @@ impl DynamicJoinSelectionExec {
             on: merge_join.on().to_vec(),
             filter: merge_join.filter().clone(),
             join_type: merge_join.join_type(),
-            projection: None,
+            projection: merge_join.projection.clone(),
             null_equality: merge_join.null_equality,
-            properties: Arc::clone(merge_join.properties()),
+            properties: undecided_properties(
+                merge_join.properties(),
+                merge_join.left(),
+                merge_join.right(),
+            ),
             selection_state: JoinInputState::Unknown,
             null_aware: false,
             plan_id,
         }))
     }
+}
+
+/// The properties an undecided join reports: those of the join it was planned
+/// as, but with at least as many output partitions as either input has.
+///
+/// The planned join's partitioning reflects its planned orientation. A
+/// `CollectLeft` join passes its right input's partitioning through, so a join
+/// planned with a one-partition table such as `nation` on the right reports a
+/// single partition, although the join this resolves into may build `nation`
+/// and output the other side's partitions. Until then DataFusion's
+/// `CombinePartialFinalAggregate` sees an aggregate over one partition and
+/// merges it into a `Single` aggregate, which later replans cannot split
+/// again: once the join resolves, the input of that aggregate is coalesced and
+/// exchanged below it, and every task of the consuming stage reads and
+/// aggregates the whole input. TPC-H q11's scalar `sum` read 32M rows in every
+/// task this way instead of one partial sum per partition.
+fn undecided_properties(
+    planned: &Arc<PlanProperties>,
+    left: &Arc<dyn ExecutionPlan>,
+    right: &Arc<dyn ExecutionPlan>,
+) -> Arc<PlanProperties> {
+    let widest = left
+        .output_partitioning()
+        .partition_count()
+        .max(right.output_partitioning().partition_count());
+    if planned.output_partitioning().partition_count() >= widest {
+        return Arc::clone(planned);
+    }
+    Arc::new(planned.as_ref().clone().with_partitioning(
+        datafusion::physical_plan::Partitioning::UnknownPartitioning(widest),
+    ))
 }
 
 /// Whether to shuffle only the prospective build side now and re-decide the
@@ -691,6 +755,28 @@ fn requires_build_staging(
     };
 
     probe_bytes >= build_bytes.saturating_mul(min_probe_ratio)
+}
+
+/// Whether `plan`'s size statistics are an estimate taken through a join that
+/// has not run yet.
+///
+/// Without distinct counts, which a shuffle does not carry, DataFusion
+/// estimates an inner join's output as the smaller input's row count. For a
+/// key/foreign-key join whose large side is the foreign key, that undercounts
+/// by the join's fan-out: TPC-H q21's `(supplier ⋈ nation) ⋈ lineitem` was
+/// estimated at 399,809 rows and produced 151,688,609. A filter's estimate, by
+/// contrast, is bounded by its input. A resolved [`ExchangeExec`] reports what
+/// its shuffle measured, so the walk stops there.
+fn size_estimated_through_join(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    if plan.is::<ExchangeExec>() {
+        return false;
+    }
+    plan.is::<HashJoinExec>()
+        || plan.is::<SortMergeJoinExec>()
+        || plan.is::<NestedLoopJoinExec>()
+        || plan.is::<CrossJoinExec>()
+        || plan.is::<SymmetricHashJoinExec>()
+        || plan.children().into_iter().any(size_estimated_through_join)
 }
 
 /// Whether the build (left) side of a `Partitioned` hash join fits the
@@ -783,7 +869,7 @@ const DEFAULT_BINARY_WIDTH_BYTES: usize = 100;
 ///
 /// Returns `None` if the estimate overflows, so the caller declines to broadcast
 /// rather than wrapping around to a small number.
-fn estimate_output_byte_size(
+pub(crate) fn estimate_output_byte_size(
     schema: &Schema,
     num_rows: usize,
     column_statistics: &[ColumnStatistics],
@@ -828,9 +914,9 @@ fn estimated_value_width(data_type: &DataType) -> usize {
 mod tests {
     use super::*;
     use crate::state::aqe::execution_plan::ExchangeExec;
-    use ballista_core::serde::scheduler::{
-        ExecutorMetadata, ExecutorOperatingSystemSpecification, ExecutorSpecification,
-        PartitionId, PartitionLocation, PartitionStats,
+    use crate::state::aqe::test::stats_table::sizeless_statistics;
+    use crate::state::aqe::test::{
+        MB, mock_partition_location, statistics_exec, unknown_statistics_exec,
     };
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::config::ExtensionOptions;
@@ -838,11 +924,11 @@ mod tests {
     use datafusion::physical_plan::displayable;
     use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::physical_plan::expressions::Column;
+    use datafusion::physical_plan::projection::ProjectionExec;
     use datafusion::physical_plan::test::exec::StatisticsExec;
 
     const BYTE_THRESHOLD: usize = 10 * 1024 * 1024;
     const ROW_THRESHOLD: usize = 1_000_000;
-    const MB: usize = 1024 * 1024;
 
     fn test_schema() -> Arc<Schema> {
         Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, false)]))
@@ -854,15 +940,8 @@ mod tests {
         num_rows: usize,
         fields: Vec<Field>,
     ) -> Arc<dyn ExecutionPlan> {
-        let column_statistics = vec![ColumnStatistics::new_unknown(); fields.len()];
-        Arc::new(StatisticsExec::new(
-            Statistics {
-                num_rows: Precision::Inexact(num_rows),
-                total_byte_size: Precision::Absent,
-                column_statistics,
-            },
-            Schema::new(fields),
-        ))
+        let schema = Schema::new(fields);
+        statistics_exec(sizeless_statistics(&schema, num_rows), &schema)
     }
 
     fn supports_collect(plan: &Arc<dyn ExecutionPlan>) -> bool {
@@ -928,24 +1007,11 @@ mod tests {
     // estimate, in both directions.
     #[test]
     fn known_total_byte_size_still_decides() {
-        let over: Arc<dyn ExecutionPlan> = Arc::new(StatisticsExec::new(
-            Statistics {
-                num_rows: Precision::Inexact(10),
-                total_byte_size: Precision::Exact(BYTE_THRESHOLD + 1),
-                column_statistics: vec![ColumnStatistics::new_unknown()],
-            },
-            Schema::new(vec![Field::new("x", DataType::Int32, false)]),
-        ));
+        let over =
+            stats_exec_with(Precision::Inexact(10), Precision::Exact(BYTE_THRESHOLD + 1));
         assert!(!supports_collect(&over));
 
-        let under: Arc<dyn ExecutionPlan> = Arc::new(StatisticsExec::new(
-            Statistics {
-                num_rows: Precision::Inexact(10),
-                total_byte_size: Precision::Exact(64),
-                column_statistics: vec![ColumnStatistics::new_unknown()],
-            },
-            Schema::new(vec![Field::new("x", DataType::Int32, false)]),
-        ));
+        let under = stats_exec_with(Precision::Inexact(10), Precision::Exact(64));
         assert!(supports_collect(&under));
     }
 
@@ -965,14 +1031,7 @@ mod tests {
     // side is small.
     #[test]
     fn does_not_collect_without_any_statistics() {
-        let plan: Arc<dyn ExecutionPlan> = Arc::new(StatisticsExec::new(
-            Statistics {
-                num_rows: Precision::Absent,
-                total_byte_size: Precision::Absent,
-                column_statistics: vec![ColumnStatistics::new_unknown()],
-            },
-            Schema::new(vec![Field::new("x", DataType::Int32, false)]),
-        ));
+        let plan = unknown_statistics_exec(&test_schema());
 
         assert!(!supports_collect(&plan));
     }
@@ -986,20 +1045,78 @@ mod tests {
         assert!(!supports_collect(&plan));
     }
 
+    // A `CollectLeft` join planned with a one-partition table on the right
+    // reports one output partition, but the join it resolves into may build
+    // that table and output the other side's partitions. The undecided join
+    // must not promise a single partition, or an aggregate above it is merged
+    // into a `Single` aggregate that later replans cannot split again.
+    #[test]
+    fn undecided_join_reports_at_least_its_widest_input() -> Result<()> {
+        use datafusion::physical_plan::repartition::RepartitionExec;
+
+        let wide: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
+            stats_exec(1_000_000),
+            Partitioning::RoundRobinBatch(8),
+        )?);
+        let narrow: Arc<dyn ExecutionPlan> = Arc::new(
+            datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec::new(
+                stats_exec(25),
+            ),
+        );
+        let planned = HashJoinExec::try_new(
+            wide,
+            narrow,
+            vec![(
+                Arc::new(Column::new("k", 0)) as _,
+                Arc::new(Column::new("k", 0)) as _,
+            )],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?;
+        assert_eq!(
+            planned.properties().output_partitioning().partition_count(),
+            1
+        );
+
+        let undecided = DynamicJoinSelectionExec::from_hash_join(&planned, 0)?;
+        assert_eq!(
+            undecided
+                .properties()
+                .output_partitioning()
+                .partition_count(),
+            8
+        );
+        // Rebuilding with the same children keeps the widened count.
+        let rebuilt = Arc::clone(&undecided).replace_children(
+            vec![Arc::clone(&undecided.left), Arc::clone(&undecided.right)],
+            datafusion::physical_plan::ReplaceChildrenOptions::new(
+                datafusion::physical_plan::ChildrenPropertiesMode::Recompute,
+            ),
+        )?;
+        assert_eq!(
+            rebuilt.properties().output_partitioning().partition_count(),
+            8
+        );
+        Ok(())
+    }
+
     /// A single-column `Int32` source reporting exactly the statistics given.
     /// The wrappers around it differ only in how `total_byte_size` is filled.
     fn stats_exec_with(
         num_rows: Precision<usize>,
         total_byte_size: Precision<usize>,
     ) -> Arc<dyn ExecutionPlan> {
-        Arc::new(StatisticsExec::new(
-            Statistics {
-                num_rows,
-                total_byte_size,
-                column_statistics: vec![ColumnStatistics::new_unknown()],
-            },
-            Schema::new(vec![Field::new("k", DataType::Int32, false)]),
-        ))
+        let schema = Schema::new(vec![Field::new("k", DataType::Int32, false)]);
+        let statistics = Statistics {
+            num_rows,
+            total_byte_size,
+            ..Statistics::new_unknown(&schema)
+        };
+        statistics_exec(statistics, &schema)
     }
 
     /// A source reporting `num_rows` rows at 16 bytes each.
@@ -1475,6 +1592,99 @@ mod tests {
         assert!(matches!(action, JoinSelectionAction::Repartition(_)));
     }
 
+    /// An inner join of a small side to a large one, whose estimate DataFusion
+    /// sizes at the small side's row count (no distinct counts are known).
+    fn join_of(small_rows: usize, large_rows: usize) -> Arc<dyn ExecutionPlan> {
+        let on: JoinOn =
+            vec![(Arc::new(Column::new("k", 0)), Arc::new(Column::new("k", 0)))];
+        let join = <HashJoinExecBuilder>::new(
+            stats_exec_rows_only(small_rows),
+            stats_exec_rows_only(large_rows),
+            on,
+            JoinType::Inner,
+        )
+        .with_partition_mode(PartitionMode::Partitioned)
+        .with_projection(Some(vec![1]))
+        .build()
+        .unwrap();
+        Arc::new(join)
+    }
+
+    /// The q21 shape (#2661): the build side is an unexecuted join whose
+    /// estimate is under the broadcast threshold, against a larger probe.
+    fn q21_shaped_action(stage_build_side: bool) -> JoinSelectionAction {
+        run_to_actual_join(
+            join_of(1_000, 1_000_000_000),
+            stats_exec_rows_only(300_000_000),
+            JoinType::Inner,
+            true,
+            STAGE_THRESHOLD,
+            ROW_THRESHOLD,
+            stage_build_side,
+        )
+    }
+
+    // The estimate through the join would pass both thresholds, but it says
+    // nothing about the real size, so the build side is measured first.
+    #[test]
+    fn stages_a_build_side_estimated_through_a_join_instead_of_broadcasting() {
+        let join = join_of(1_000, 1_000_000_000);
+        assert!(
+            supports_collect(&join),
+            "precondition: the join's estimate alone would broadcast"
+        );
+
+        assert!(matches!(
+            q21_shaped_action(true),
+            JoinSelectionAction::StageBuildSide {
+                build_is_right: false
+            }
+        ));
+    }
+
+    #[test]
+    fn repartitions_a_build_side_estimated_through_a_join_without_staging() {
+        assert!(matches!(
+            q21_shaped_action(false),
+            JoinSelectionAction::Repartition(_)
+        ));
+    }
+
+    // Once the join has run behind an exchange, its size is measured, and a
+    // build side that really is small is broadcast as before.
+    #[test]
+    fn broadcasts_a_join_output_once_it_is_measured() {
+        let measured = resolved_exchange_over(join_of(1_000, 1_000_000_000), &[64, 64]);
+        assert!(!size_estimated_through_join(&measured));
+
+        let action = run_to_actual_join(
+            measured,
+            stats_exec_rows_only(300_000_000),
+            JoinType::Inner,
+            true,
+            STAGE_THRESHOLD,
+            ROW_THRESHOLD,
+            true,
+        );
+        assert!(is_collected(&action));
+    }
+
+    #[test]
+    fn size_estimated_through_join_looks_below_other_operators() {
+        let projected: Arc<dyn ExecutionPlan> = Arc::new(
+            ProjectionExec::try_new(
+                vec![(
+                    Arc::new(Column::new("k", 0)) as Arc<dyn PhysicalExpr>,
+                    "k".to_string(),
+                )],
+                join_of(1_000, 1_000_000_000),
+            )
+            .unwrap(),
+        );
+        assert!(size_estimated_through_join(&projected));
+        assert!(!size_estimated_through_join(&stats_exec(1_000)));
+    }
+
     /// Constructs a minimal `DynamicJoinSelectionExec` around the given children.
     /// Properties are borrowed from the left child — correct enough for unit tests
     /// that only exercise `children_resolved`.
@@ -1608,8 +1818,16 @@ mod tests {
     fn test_exchange_with_partition_bytes(
         per_partition_bytes: &[usize],
     ) -> Arc<dyn ExecutionPlan> {
-        let schema = test_schema();
-        let input = Arc::new(EmptyExec::new(schema)) as Arc<dyn ExecutionPlan>;
+        let input = Arc::new(EmptyExec::new(test_schema())) as Arc<dyn ExecutionPlan>;
+        resolved_exchange_over(input, per_partition_bytes)
+    }
+
+    /// An `ExchangeExec` over `input` whose shuffle has resolved with one
+    /// location per partition, each reporting the given byte size.
+    fn resolved_exchange_over(
+        input: Arc<dyn ExecutionPlan>,
+        per_partition_bytes: &[usize],
+    ) -> Arc<dyn ExecutionPlan> {
         let n = per_partition_bytes.len();
         let exchange =
             ExchangeExec::new(input, Some(Partitioning::UnknownPartitioning(n)), 0);
@@ -1617,32 +1835,7 @@ mod tests {
         let partitions = per_partition_bytes
             .iter()
             .enumerate()
-            .map(|(idx, &bytes)| {
-                vec![PartitionLocation {
-                    path: String::new(),
-                    map_partition_id: 0,
-                    partition_id: PartitionId {
-                        job_id: "".into(),
-                        stage_id: 0,
-                        partition_id: idx,
-                    },
-                    executor_meta: ExecutorMetadata {
-                        id: "".to_string(),
-                        host: "".to_string(),
-                        port: 0,
-                        grpc_port: 0,
-                        specification: ExecutorSpecification::default().with_vcores(0),
-                        os_info: ExecutorOperatingSystemSpecification::default(),
-                    },
-                    partition_stats: PartitionStats::new(
-                        Some(1),
-                        None,
-                        Some(bytes as u64),
-                    ),
-                    file_id: None,
-                    is_sort_shuffle: false,
-                }]
-            })
+            .map(|(idx, &bytes)| vec![mock_partition_location(idx, 1, bytes as u64)])
             .collect();
         exchange.resolve_shuffle_partitions(partitions);
 
@@ -1730,6 +1923,39 @@ mod tests {
             .indent(false)
             .to_string();
         assert!(rendered.contains("SortMergeJoinExec"), "{rendered}");
+    }
+
+    // A hash join's embedded projection must survive the fallback, or the sort-merge
+    // join emits every column of both inputs and the plan above reads the wrong ones.
+    #[test]
+    fn sort_merge_join_fallback_keeps_the_projection() {
+        let exec = DynamicJoinSelectionExec {
+            projection: Some(vec![1]),
+            ..repartitioned_join_between_exchanges(&[500 * MB], PROBE_PARTITION_BYTES)
+        };
+        let action = exec
+            .to_actual_join(&config_with_max_build(200 * MB))
+            .unwrap();
+        let plan = resolved_plan(&action);
+        assert!(plan.is::<SortMergeJoinExec>(), "{}", plan.name());
+        assert_eq!(plan.schema().fields().len(), 1);
+    }
+
+    // A planned sort-merge join's embedded projection must carry over into the
+    // undecided join, whose properties already report the projected schema.
+    #[test]
+    fn from_sort_join_keeps_the_projection() {
+        let join = repartitioned_join_between_exchanges(&[MB], &[MB])
+            .to_sort_merge_join()
+            .unwrap()
+            .with_projection(Some(vec![1]))
+            .unwrap();
+        let dynamic = DynamicJoinSelectionExec::from_sort_join(&join, 0).unwrap();
+        assert_eq!(dynamic.projection, Some(vec![1]));
+        assert_eq!(
+            dynamic.to_sort_merge_join().unwrap().schema(),
+            join.schema()
+        );
     }
 
     // A build partition within the configured max keeps the Partitioned hash

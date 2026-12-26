@@ -118,6 +118,38 @@ pub(crate) async fn running_job_id(
     }
 }
 
+/// The ids of every job the scheduler currently lists, in any state, in the
+/// order the jobs started. Retries request errors, as `running_job_id` does.
+pub(crate) async fn job_ids(
+    client: &reqwest::Client,
+    rest_url: &str,
+) -> Result<Vec<String>, String> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match get_json(client, format!("{rest_url}/api/jobs")).await {
+            Ok(body) => {
+                let mut jobs: Vec<(u64, String)> = body
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|j| {
+                        let id = j.get("job_id")?.as_str()?.to_string();
+                        let started =
+                            j.get("start_time").and_then(|v| v.as_u64()).unwrap_or(0);
+                        Some((started, id))
+                    })
+                    .collect();
+                jobs.sort();
+                return Ok(jobs.into_iter().map(|(_, id)| id).collect());
+            }
+            Err(e) if Instant::now() > deadline => {
+                return Err(format!("timed out listing jobs; last error: {e}"));
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    }
+}
+
 /// The stage summary for `job_id`.
 pub(crate) async fn stages(
     client: &reqwest::Client,
@@ -125,6 +157,54 @@ pub(crate) async fn stages(
     job_id: &str,
 ) -> Result<Value, String> {
     get_json(client, format!("{rest_url}/api/job/{job_id}/stages")).await
+}
+
+/// The summary of `stage_id` in a job's stage listing, whose stage ids come
+/// back as strings.
+pub(crate) fn find_stage(
+    stages: &serde_json::Value,
+    stage_id: usize,
+) -> Option<&serde_json::Value> {
+    stages.get("stages")?.as_array()?.iter().find(|s| {
+        s.get("stage_id").and_then(|v| v.as_str()) == Some(stage_id.to_string().as_str())
+    })
+}
+
+/// Block until a task of `stage_id` is in `state` ("Running", "Successful").
+/// Retries request errors until the deadline (see `running_job_id`).
+pub(crate) async fn await_stage_task_state(
+    client: &reqwest::Client,
+    rest_url: &str,
+    job_id: &str,
+    stage_id: usize,
+    state: &str,
+) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut last_err = "no request attempted".to_string();
+    loop {
+        match stages(client, rest_url, job_id).await {
+            Ok(stages) => {
+                let hit = find_stage(&stages, stage_id)
+                    .and_then(|stage| stage.get("tasks"))
+                    .and_then(|tasks| tasks.as_array())
+                    .is_some_and(|tasks| {
+                        tasks.iter().any(|t| {
+                            t.get("status").and_then(|s| s.as_str()) == Some(state)
+                        })
+                    });
+                if hit {
+                    return Ok(());
+                }
+            }
+            Err(e) => last_err = e,
+        }
+        if Instant::now() > deadline {
+            return Err(format!(
+                "timed out waiting for a {state} task in stage {stage_id}; last error: {last_err}"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 /// Block until any task in any stage is Running.

@@ -24,8 +24,9 @@ use std::sync::Arc;
 
 use ballista_core::JobId;
 use ballista_core::error::{BallistaError, Result};
-use ballista_core::serde::protobuf::{JobStatus, SuccessfulJob, job_status};
-use ballista_flight_sql::backend::{QueryBackend, QueryResult};
+use ballista_core::extension::SessionConfigExt;
+use ballista_core::serde::protobuf::{JobStatus, RunningJob, SuccessfulJob, job_status};
+use ballista_flight_sql::backend::{PipelinedOutput, QueryBackend, QueryResult};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::SessionContext;
@@ -51,7 +52,7 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> QueryBackend
     }
 
     async fn close_session(&self, session_id: &str) -> Result<()> {
-        self.state.session_manager.remove_session(session_id).await
+        self.remove_session_and_caches(session_id).await
     }
 
     async fn execute(
@@ -70,6 +71,33 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> QueryBackend
 
         while let Some(status) = statuses.recv().await {
             match status.status {
+                // A pipelined job streams its result while it runs, and cannot
+                // finish until the result is read, so hand it over as soon as
+                // its final stage is placed. One small enough to finish first
+                // still serves its result from the same places.
+                Some(job_status::Status::Running(RunningJob {
+                    pipelined_output_locations,
+                    ..
+                }))
+                | Some(job_status::Status::Successful(SuccessfulJob {
+                    pipelined_output_locations,
+                    ..
+                })) if !pipelined_output_locations.is_empty() => {
+                    let schema = self.result_schema(&job_id, &ctx, &plan).await?;
+                    return Ok(QueryResult {
+                        job_id: job_id.to_string(),
+                        schema,
+                        partitions: vec![],
+                        pipelined: Some(PipelinedOutput {
+                            partitions: pipelined_output_locations,
+                            registration_timeout: ctx
+                                .state()
+                                .config()
+                                .ballista_config()
+                                .pipelined_registration_timeout(),
+                        }),
+                    });
+                }
                 Some(job_status::Status::Successful(SuccessfulJob {
                     partition_location,
                     ..
@@ -79,6 +107,7 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> QueryBackend
                         job_id: job_id.to_string(),
                         schema,
                         partitions: partition_location,
+                        pipelined: None,
                     });
                 }
                 Some(job_status::Status::Failed(failed)) => {
@@ -123,10 +152,10 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerServer<T
             .get_job_execution_graph(job_id)
             .await?;
         let final_stage_schema = graph.and_then(|graph| {
+            let stage_id = graph.final_stage_ids().into_iter().next()?;
             graph
                 .stages()
-                .values()
-                .find(|stage| stage.output_links().is_empty())
+                .get(&stage_id)
                 .map(|stage| stage.plan().schema())
         });
 

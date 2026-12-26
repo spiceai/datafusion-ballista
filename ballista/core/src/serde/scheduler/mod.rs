@@ -65,6 +65,24 @@ pub enum Action {
         /// asks for whatever the identifiers above address.
         byte_ranges: Vec<ByteRange>,
     },
+    /// Stream one output partition of a running pipelined producer task
+    FetchPipelinedPartition {
+        /// The job identifier.
+        job_id: JobId,
+        /// The producer stage.
+        stage_id: usize,
+        /// The producer task within its stage.
+        task_id: usize,
+        /// The global output partition of the producer stage.
+        partition_id: usize,
+        /// Hostname or IP address of the executor running the producer task.
+        host: String,
+        /// Port of that executor's Flight service.
+        port: u16,
+        /// How long the executor waits for the producer task to start, in
+        /// milliseconds. Zero uses the executor's default.
+        registration_timeout_ms: u64,
+    },
 }
 
 impl PartitionLocation {
@@ -162,6 +180,12 @@ pub struct TaskKey {
     pub task_id: usize,
 }
 
+impl std::fmt::Display for TaskKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}/{}", self.job_id, self.stage_id, self.task_id)
+    }
+}
+
 impl PartitionId {
     /// Creates a new partition ID with the given job, stage, and partition identifiers.
     pub fn new(job_id: &JobId, stage_id: usize, partition_id: usize) -> Self {
@@ -180,8 +204,8 @@ pub struct PartitionLocation {
     pub map_partition_id: usize,
     /// The partition identifier.
     pub partition_id: PartitionId,
-    /// Metadata about the executor hosting this partition.
-    pub executor_meta: ExecutorMetadata,
+    /// The executor hosting this partition.
+    pub executor_meta: Arc<ExecutorEndpoint>,
     /// Statistics about the partition data.
     pub partition_stats: PartitionStats,
     /// Spice fork: explicit location of the partition data (local path,
@@ -211,7 +235,43 @@ impl PartitionLocation {
     }
 }
 
-/// Meta-data for an executor, used when fetching shuffle partitions from other executors.
+/// Where a producer task of a pipelined stage serves one of its output
+/// partitions while it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipelinedPartitionLocation {
+    /// Job, producer stage, and global output partition.
+    pub partition_id: PartitionId,
+    /// The producer task within its stage.
+    pub task_id: usize,
+    /// The executor running the producer task.
+    pub executor_meta: Arc<ExecutorEndpoint>,
+}
+
+/// Where a reader fetches a partition from.
+///
+/// A plan can refer to one executor from thousands of partition locations, so
+/// this holds only what a fetch needs and is shared between locations.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ExecutorEndpoint {
+    /// Unique executor identifier.
+    pub id: String,
+    /// Hostname or IP address of the executor.
+    pub host: String,
+    /// Port number for data transfer.
+    pub port: u16,
+}
+
+impl From<&ExecutorMetadata> for ExecutorEndpoint {
+    fn from(metadata: &ExecutorMetadata) -> Self {
+        Self {
+            id: metadata.id.clone(),
+            host: metadata.host.clone(),
+            port: metadata.port,
+        }
+    }
+}
+
+/// What the scheduler records about a registered executor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ExecutorMetadata {
     /// Unique executor identifier.
