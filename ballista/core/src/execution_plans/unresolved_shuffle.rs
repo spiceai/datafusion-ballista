@@ -228,3 +228,58 @@ impl ExecutionPlan for UnresolvedShuffleExec {
         Ok(Arc::new(Statistics::new_unknown(&self.schema())))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::execution_plans::PartitionGroup;
+    use crate::execution_plans::test_util::int32_schema;
+
+    #[tokio::test]
+    async fn test_unresolved_shuffle_exec_display_with_coalesce_renders_k_of_m() {
+        let schema = int32_schema();
+        let coalesce = CoalescePlan {
+            upstream_partition_count: 8,
+            groups: vec![
+                PartitionGroup {
+                    upstream_indices: vec![0, 1, 2],
+                },
+                PartitionGroup {
+                    upstream_indices: vec![3, 4],
+                },
+                PartitionGroup {
+                    upstream_indices: vec![5, 6, 7],
+                },
+            ],
+        };
+        let exec = UnresolvedShuffleExec::new_coalesced(
+            1,
+            schema,
+            Partitioning::UnknownPartitioning(3),
+            coalesce,
+        );
+        let s = format!(
+            "{}",
+            datafusion::physical_plan::displayable(&exec).indent(false)
+        );
+        assert!(
+            s.contains(", coalesce: 3 of 8"),
+            "expected ', coalesce: 3 of 8' annotation; got: {s}"
+        );
+    }
+
+    #[test]
+    fn display_includes_stage_id() {
+        let schema = int32_schema();
+        let exec =
+            UnresolvedShuffleExec::new(3, schema, Partitioning::UnknownPartitioning(4));
+        let s = format!(
+            "{}",
+            datafusion::physical_plan::displayable(&exec).indent(false)
+        );
+        assert!(
+            s.contains("stage=3"),
+            "expected stage id in display, got: {s}"
+        );
+    }
+}

@@ -39,6 +39,7 @@ use ballista_core::serde::protobuf::{
     scheduler_grpc_client::SchedulerGrpcClient,
 };
 use ballista_core::serde::scheduler::{ExecutorSpecification, TaskKey};
+use ballista_core::utils::redact_key_value_pairs;
 use ballista_core::vcore_permit::{LEND_AFTER, VcorePermit};
 use datafusion::execution::context::TaskContext;
 use datafusion::physical_plan::ExecutionPlan;
@@ -70,7 +71,7 @@ const NOTIFIED_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const QUIET_AFTER_FAILURES: u32 = 5;
 
 /// Maximum time the poll loop waits for a free vcore before polling the
-/// scheduler anyway. `poll_work` doubles as the executor's heartbeat under
+/// scheduler anyway. `poll_work` is what keeps the executor alive under
 /// pull-based scheduling, so a fully-busy executor must keep polling (reporting
 /// zero free vcores) or the scheduler times it out and resets its tasks. Kept
 /// well below the scheduler's executor timeout.
@@ -92,6 +93,13 @@ const HEARTBEAT_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// `poll_work` call to the scheduler has been attempted, so an embedder can
 /// wait for the executor to be wired up before submitting work.
 ///
+/// A task holds one permit per vcore the scheduler charged for it
+/// (`TaskDefinition::vcores_consumed`) until it finishes, so the free count
+/// reported on each poll is the number of vcores not in use. The scheduler
+/// sizes tasks to that count and, under pull-based scheduling, does not track
+/// the executor's vcores in use itself. A task holding fewer permits than
+/// vcores would let the executor take on more partitions than it has vcores.
+///
 /// `poll_now_notify`, when provided, wakes an idle poll loop immediately
 /// (typically wired to the scheduler's `on_work_available` callback) instead
 /// of waiting out the idle interval. A notification sent mid-poll is not
@@ -104,21 +112,18 @@ const HEARTBEAT_POLL_INTERVAL: Duration = Duration::from_secs(5);
 ///
 /// **Shared semaphores**: when one semaphore is shared across loops that
 /// connect to different schedulers, each scheduler independently sees the
-/// current free capacity and may dispatch up to that many tasks. The semaphore
-/// still caps total concurrent execution — tasks that cannot run immediately
-/// wait for capacity — but both schedulers may over-commit relative to what
-/// the semaphore can actually admit at once. This is intentional: the
-/// semaphore acts as an execution throttle, not a reservation system.
+/// current free capacity and may dispatch up to that many vcores' worth of
+/// tasks. The semaphore still caps total concurrent execution — tasks that
+/// cannot run immediately wait for capacity — but both schedulers may
+/// over-commit relative to what the semaphore can actually admit at once. This
+/// is intentional: the semaphore acts as an execution throttle, not a
+/// reservation system.
 ///
-/// **Semaphore sizing**: if the provided semaphore allows more concurrent
-/// tasks than the executor's thread pool has threads, excess admitted tasks
-/// will queue behind running ones. The caller is responsible for sizing the
-/// semaphore appropriately for their thread pool.
-///
-/// # Panics
-///
-/// Panics on startup if `free_vcores` is a semaphore with zero permits,
-/// which would cause the loop to deadlock immediately.
+/// **Semaphore sizing**: if the provided semaphore has more permits than the
+/// executor's thread pool has threads, the partitions admitted beyond that will
+/// queue behind running ones. The caller is responsible for sizing the
+/// semaphore appropriately for their thread pool, and for eventually giving it
+/// the vcores the executor registered with: a task may hold up to that many.
 pub async fn poll_loop<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan, C>(
     mut scheduler: SchedulerGrpcClient<C>,
     executor: Arc<Executor>,
@@ -149,6 +154,10 @@ where
     // object stores are bound. That cannot stall the loop, because it waits
     // for a permit only up to HEARTBEAT_POLL_INTERVAL and then polls anyway,
     // reporting `num_free_vcores: 0`; a closed semaphore ends it with an error.
+    //
+    // For the same reason a task's permits are capped by the vcores the
+    // executor registered with, not by the permits available now.
+    let total_vcores = executor_specification.vcores.max(1);
 
     let (task_status_sender, mut task_status_receiver) =
         std::sync::mpsc::channel::<TaskStatus>();
@@ -188,7 +197,7 @@ where
     // once, so at-least-once delivery is safe.
     let mut pending_status: Vec<TaskStatus> = Vec::new();
 
-    // Tasks bound by the scheduler that are still waiting for their vcore.
+    // Vcores of tasks bound by the scheduler that are still waiting for them.
     // They wait inside the task, never here, so a vcore taken back by a
     // resuming task cannot stall this loop (and with it the heartbeat).
     let queued = Arc::new(AtomicUsize::new(0));
@@ -196,8 +205,9 @@ where
     loop {
         // Wait for a vcore permit before asking for new work, but cap the wait
         // so a fully-busy executor still polls the scheduler periodically.
-        // `poll_work` is the executor's ONLY heartbeat under pull-based
-        // scheduling (the scheduler records a heartbeat on every poll). If every
+        // `poll_work` is what keeps the executor alive under pull-based
+        // scheduling (the scheduler records a heartbeat on every poll; the
+        // metrics heartbeats aren't relied on for liveness). If every
         // vcore is held by a task running longer than the scheduler's executor
         // timeout, blocking here indefinitely stops heartbeats, so the scheduler
         // wrongly marks this healthy-but-busy executor dead and resets its
@@ -261,6 +271,7 @@ where
                     let job_id: JobId = cleanup.job_id.clone().into();
                     let work_dir = executor.work_dir.clone();
                     let remove_stage_ids = cleanup.remove_stage_ids.clone();
+                    executor.remove_pipelined_job_data(&job_id, &remove_stage_ids);
 
                     // In poll-based cleanup, removing job data is fire-and-forget.
                     // Failures here do not affect task execution and are only logged.
@@ -276,11 +287,13 @@ where
                 for task in tasks {
                     let task_status_sender = task_status_sender.clone();
 
-                    // The task waits for its vcore before it runs; this loop
-                    // never waits for one, because it is the heartbeat.
+                    // The task waits for its vcores before it runs; this loop
+                    // never waits for them, because it is the heartbeat.
+                    let count = task_permits(&task, total_vcores);
                     let slot = TaskSlot {
                         vcores: Arc::clone(&free_vcores),
-                        _queued: QueuedTask::new(&queued),
+                        count,
+                        _queued: QueuedTask::new(&queued, count),
                     };
 
                     let start_exec_time = SystemTime::now()
@@ -387,6 +400,28 @@ where
     }
 }
 
+/// Permits a task holds while it runs: one per vcore the scheduler charged for
+/// it, so that the free count `poll_loop` reports is the vcores not in use.
+///
+/// At least 1, as a scheduler that predates `vcores_consumed` sends 0. At most
+/// `total_vcores`: waiting for more permits than the semaphore holds never
+/// ends, and the task would never run.
+fn task_permits(task: &TaskDefinition, total_vcores: u32) -> u32 {
+    let permits = task.vcores_consumed.clamp(1, total_vcores);
+    if permits < task.vcores_consumed {
+        warn!(
+            "Task [TID {}/{}.{}/{}.{}] was charged {} vcores but the executor has {total_vcores}, holding {permits}",
+            task.job_id,
+            task.stage_id,
+            task.stage_attempt_num,
+            task.task_id,
+            task.task_attempt_num,
+            task.vcores_consumed,
+        );
+    }
+    permits
+}
+
 /// Tries to get meaningful description from panic-error.
 pub(crate) fn any_to_string(any: &Box<dyn Any + Send>) -> String {
     if let Some(s) = any.downcast_ref::<&str>() {
@@ -400,25 +435,33 @@ pub(crate) fn any_to_string(any: &Box<dyn Any + Send>) -> String {
     }
 }
 
-/// Counts a task as bound but still waiting for its vcore while alive.
-struct QueuedTask(Arc<AtomicUsize>);
+/// Counts a task's vcores as bound but not yet acquired while alive.
+struct QueuedTask {
+    queued: Arc<AtomicUsize>,
+    count: usize,
+}
 
 impl QueuedTask {
-    fn new(queued: &Arc<AtomicUsize>) -> Self {
-        queued.fetch_add(1, Ordering::AcqRel);
-        Self(Arc::clone(queued))
+    fn new(queued: &Arc<AtomicUsize>, count: u32) -> Self {
+        let count = count as usize;
+        queued.fetch_add(count, Ordering::AcqRel);
+        Self {
+            queued: Arc::clone(queued),
+            count,
+        }
     }
 }
 
 impl Drop for QueuedTask {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.queued.fetch_sub(self.count, Ordering::AcqRel);
     }
 }
 
-/// A task bound by the scheduler, waiting for its vcore before it runs.
+/// A task bound by the scheduler, waiting for its vcores before it runs.
 struct TaskSlot {
     vcores: Arc<Semaphore>,
+    count: u32,
     _queued: QueuedTask,
 }
 
@@ -448,7 +491,7 @@ impl Drop for HeldSlot {
 }
 
 /// Vcores to advertise: free vcores, including those released by suspended
-/// tasks, minus bound tasks still waiting for a vcore.
+/// tasks, minus those bound tasks are still waiting for.
 fn free_slots(vcores: &Semaphore, queued: usize) -> u32 {
     u32::try_from(vcores.available_permits().saturating_sub(queued)).unwrap_or(u32::MAX)
 }
@@ -478,7 +521,8 @@ async fn run_received_task<T: 'static + AsLogicalPlan, U: 'static + AsExecutionP
 
     trace!(
         "Received task: [{}], task_properties: {:?}",
-        task_identity, task.props
+        task_identity,
+        redact_key_value_pairs(&task.props)
     );
     let session_config = executor.produce_config();
     let session_config = session_config.update_from_key_value_pair(&task.props);
@@ -497,7 +541,8 @@ async fn run_received_task<T: 'static + AsLogicalPlan, U: 'static + AsExecutionP
 
     // Lent only while all of the task waits on remote I/O marked with
     // `io_wait()`, and only if the application set `VcoreHook`.
-    let permit = VcorePermit::new(Arc::clone(&slot.vcores), LEND_AFTER);
+    let permit =
+        VcorePermit::with_count(Arc::clone(&slot.vcores), slot.count, LEND_AFTER);
 
     let session_id = task.session_id.clone();
     let task_context = Arc::new(TaskContext::new(
@@ -566,6 +611,7 @@ async fn run_received_task<T: 'static + AsLogicalPlan, U: 'static + AsExecutionP
             .ok();
         let runtime_stats = query_stage_exec.collect_runtime_stats_reports();
         let column_stats = query_stage_exec.collect_column_stats();
+        let runtime_filters = query_stage_exec.collect_runtime_filter_reports();
         // Collect only when the task otherwise succeeded: a failed task's
         // partial state is meaningless, and its own error is the useful one.
         // A collection failure fails the task — these are load-bearing for the
@@ -601,6 +647,7 @@ async fn run_received_task<T: 'static + AsLogicalPlan, U: 'static + AsExecutionP
                 runtime_stats,
                 window_state,
                 column_stats,
+                runtime_filters,
             },
         ));
 
@@ -798,7 +845,7 @@ mod tests {
             until(UNWIND_WITHIN, || executor.active_task_count() == 1).await,
             "a task waiting for its vcore is not tracked by the executor"
         );
-        let mut drained = Box::pin(TasksDrainedFuture(Arc::clone(&executor)));
+        let mut drained = std::pin::pin!(TasksDrainedFuture(Arc::clone(&executor)));
         assert!(futures::poll!(drained.as_mut()).is_pending());
 
         assert!(
@@ -864,7 +911,8 @@ mod tests {
     fn slot(vcores: &Arc<Semaphore>, queued: &Arc<AtomicUsize>) -> TaskSlot {
         TaskSlot {
             vcores: Arc::clone(vcores),
-            _queued: QueuedTask::new(queued),
+            count: 1,
+            _queued: QueuedTask::new(queued, 1),
         }
     }
 
@@ -1142,5 +1190,346 @@ mod tests {
         drop(held);
         assert!(!permit.is_held());
         assert_eq!(vcores.available_permits(), 1);
+    }
+}
+
+#[cfg(test)]
+mod permit_tests {
+    use super::poll_loop;
+    use crate::execution_engine::{ExecutionEngine, QueryStageExecutor};
+    use crate::executor::Executor;
+    use crate::health::ExecutorHealth;
+    use crate::metrics::LoggingMetricsCollector;
+    use crate::test_util::fresh_runtime_producer;
+    use ballista_core::JobId;
+    use ballista_core::registry::BallistaFunctionRegistry;
+    use ballista_core::serde::BallistaCodec;
+    use ballista_core::serde::protobuf::scheduler_grpc_client::SchedulerGrpcClient;
+    use ballista_core::serde::protobuf::scheduler_grpc_server::{
+        SchedulerGrpc, SchedulerGrpcServer,
+    };
+    use ballista_core::serde::protobuf::{
+        CancelJobParams, CancelJobResult, CleanJobDataParams, CleanJobDataResult,
+        CreateUpdateSessionParams, CreateUpdateSessionResult, ExecuteQueryParams,
+        ExecuteQueryResult, ExecutorRegistration, ExecutorStoppedParams,
+        ExecutorStoppedResult, GetCatalogParams, GetCatalogResult, GetJobMetricsParams,
+        GetJobMetricsResult, GetJobStatusParams, GetJobStatusResult,
+        GetRemoteFunctionsParams, GetRemoteFunctionsResult, HeartBeatParams,
+        HeartBeatResult, PollWorkParams, PollWorkResult, RegisterExecutorParams,
+        RegisterExecutorResult, RemoveSessionParams, RemoveSessionResult,
+        ShuffleWritePartition, TaskDefinition, UpdateTaskStatusParams,
+        UpdateTaskStatusResult,
+    };
+    use ballista_core::serde::scheduler::ExecutorSpecification;
+    use ballista_core::utils::default_config_producer;
+    use datafusion::arrow::datatypes::Schema;
+    use datafusion::error::Result;
+    use datafusion::execution::context::TaskContext;
+    use datafusion::physical_plan::ExecutionPlan;
+    use datafusion::physical_plan::empty::EmptyExec;
+    use datafusion::physical_plan::metrics::MetricsSet;
+    use datafusion::prelude::SessionConfig;
+    use datafusion_proto::bytes::physical_plan_to_bytes;
+    use parking_lot::Mutex;
+    use std::fmt::{self, Display};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::{Notify, Semaphore};
+    use tonic::codegen::BoxStream;
+    use tonic::{Request, Response, Status};
+
+    /// Vcores of the executor under test.
+    const VCORES: usize = 8;
+
+    /// How long to wait for something the test expects to happen. Only
+    /// reached when it doesn't.
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// Execution engine whose tasks announce that they started and then run
+    /// until released, so a test can look at the executor mid-task. It is its
+    /// own query stage: the tasks it creates share its two signals.
+    #[derive(Clone, Debug)]
+    struct BlockingEngine {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+        plan: EmptyExec,
+    }
+
+    impl Default for BlockingEngine {
+        fn default() -> Self {
+            Self {
+                started: Arc::default(),
+                release: Arc::default(),
+                plan: EmptyExec::new(Arc::new(Schema::empty())),
+            }
+        }
+    }
+
+    impl ExecutionEngine for BlockingEngine {
+        fn create_query_stage_exec(
+            &self,
+            _job_id: JobId,
+            _stage_id: usize,
+            _task_id: usize,
+            _global_output_partition_ids: Vec<usize>,
+            _plan: Arc<dyn ExecutionPlan>,
+            _work_dir: &str,
+            _config: &SessionConfig,
+        ) -> Result<Arc<dyn QueryStageExecutor>> {
+            Ok(Arc::new(self.clone()))
+        }
+    }
+
+    impl Display for BlockingEngine {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "BlockingEngine")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl QueryStageExecutor for BlockingEngine {
+        async fn execute_query_stage(
+            &self,
+            _task_id: usize,
+            _context: Arc<TaskContext>,
+        ) -> Result<Vec<ShuffleWritePartition>> {
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(vec![])
+        }
+
+        fn collect_plan_metrics(&self) -> Vec<MetricsSet> {
+            vec![]
+        }
+
+        fn plan(&self) -> &dyn ExecutionPlan {
+            &self.plan
+        }
+    }
+
+    type GrpcResult<T> = std::result::Result<Response<T>, Status>;
+
+    fn not_called<T>() -> GrpcResult<T> {
+        Err(Status::unimplemented("not called by the poll loop"))
+    }
+
+    /// A scheduler that hands out one task on the first poll and nothing after.
+    struct MockScheduler {
+        task: Mutex<Option<TaskDefinition>>,
+    }
+
+    #[tonic::async_trait]
+    impl SchedulerGrpc for MockScheduler {
+        type ExecuteQueryPushStream = BoxStream<GetJobStatusResult>;
+
+        async fn poll_work(
+            &self,
+            _: Request<PollWorkParams>,
+        ) -> GrpcResult<PollWorkResult> {
+            Ok(Response::new(PollWorkResult {
+                tasks: self.task.lock().take().into_iter().collect(),
+                jobs_to_clean: vec![],
+            }))
+        }
+
+        async fn register_executor(
+            &self,
+            _: Request<RegisterExecutorParams>,
+        ) -> GrpcResult<RegisterExecutorResult> {
+            not_called()
+        }
+
+        async fn heart_beat_from_executor(
+            &self,
+            _: Request<HeartBeatParams>,
+        ) -> GrpcResult<HeartBeatResult> {
+            not_called()
+        }
+
+        async fn update_task_status(
+            &self,
+            _: Request<UpdateTaskStatusParams>,
+        ) -> GrpcResult<UpdateTaskStatusResult> {
+            not_called()
+        }
+
+        async fn create_update_session(
+            &self,
+            _: Request<CreateUpdateSessionParams>,
+        ) -> GrpcResult<CreateUpdateSessionResult> {
+            not_called()
+        }
+
+        async fn remove_session(
+            &self,
+            _: Request<RemoveSessionParams>,
+        ) -> GrpcResult<RemoveSessionResult> {
+            not_called()
+        }
+
+        async fn execute_query_push(
+            &self,
+            _: Request<ExecuteQueryParams>,
+        ) -> GrpcResult<Self::ExecuteQueryPushStream> {
+            not_called()
+        }
+
+        async fn execute_query(
+            &self,
+            _: Request<ExecuteQueryParams>,
+        ) -> GrpcResult<ExecuteQueryResult> {
+            not_called()
+        }
+
+        async fn get_job_status(
+            &self,
+            _: Request<GetJobStatusParams>,
+        ) -> GrpcResult<GetJobStatusResult> {
+            not_called()
+        }
+
+        async fn get_job_metrics(
+            &self,
+            _: Request<GetJobMetricsParams>,
+        ) -> GrpcResult<GetJobMetricsResult> {
+            not_called()
+        }
+
+        async fn get_catalog(
+            &self,
+            _: Request<GetCatalogParams>,
+        ) -> GrpcResult<GetCatalogResult> {
+            not_called()
+        }
+
+        async fn get_remote_functions(
+            &self,
+            _: Request<GetRemoteFunctionsParams>,
+        ) -> GrpcResult<GetRemoteFunctionsResult> {
+            not_called()
+        }
+
+        async fn executor_stopped(
+            &self,
+            _: Request<ExecutorStoppedParams>,
+        ) -> GrpcResult<ExecutorStoppedResult> {
+            not_called()
+        }
+
+        async fn cancel_job(
+            &self,
+            _: Request<CancelJobParams>,
+        ) -> GrpcResult<CancelJobResult> {
+            not_called()
+        }
+
+        async fn clean_job_data(
+            &self,
+            _: Request<CleanJobDataParams>,
+        ) -> GrpcResult<CleanJobDataResult> {
+            not_called()
+        }
+    }
+
+    /// A task the scheduler charged `vcores_consumed` vcores for, with a plan
+    /// the executor can decode.
+    fn task_definition(vcores_consumed: u32) -> TaskDefinition {
+        let plan: Arc<dyn ExecutionPlan> =
+            Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
+        TaskDefinition {
+            plan: physical_plan_to_bytes(plan)
+                .expect("encoding the plan")
+                .to_vec(),
+            vcores_consumed,
+            ..Default::default()
+        }
+    }
+
+    /// Runs the poll loop of an idle `VCORES`-vcore executor against a scheduler
+    /// that hands it one task charged `vcores_consumed` vcores, and asserts that
+    /// `expected_free` vcores were free while that task ran. Also checks that
+    /// the task gives them all back once it finishes.
+    async fn assert_free_vcores_while_task_runs(
+        vcores_consumed: usize,
+        expected_free: usize,
+    ) {
+        let engine = BlockingEngine::default();
+        let executor = Arc::new(Executor::new(
+            ExecutorRegistration {
+                id: "executor".to_string(),
+                specification: Some(
+                    ExecutorSpecification::default()
+                        .with_vcores(VCORES as u32)
+                        .into(),
+                ),
+                ..Default::default()
+            },
+            "",
+            fresh_runtime_producer(),
+            Arc::new(default_config_producer),
+            Arc::new(BallistaFunctionRegistry::default()),
+            Arc::new(LoggingMetricsCollector::default()),
+            VCORES,
+            Some(Arc::new(engine.clone())),
+        ));
+
+        let scheduler =
+            SchedulerGrpcClient::new(SchedulerGrpcServer::new(MockScheduler {
+                task: Mutex::new(Some(task_definition(vcores_consumed as u32))),
+            }));
+        let free_vcores = Arc::new(Semaphore::new(VCORES));
+        crate::test_util::register_lasting_transport_runtime();
+        let handle = tokio::spawn(poll_loop(
+            scheduler,
+            executor,
+            BallistaCodec::default(),
+            None,
+            None,
+            Some(free_vcores.clone()),
+            ExecutorHealth::new(),
+        ));
+
+        tokio::time::timeout(TIMEOUT, engine.started.notified())
+            .await
+            .expect("the task never started; the poll loop is stuck acquiring vcores");
+        let free_while_running = free_vcores.available_permits();
+
+        engine.release.notify_one();
+        // All the vcores can be taken at once only after the task gives its own back.
+        let _all_back =
+            tokio::time::timeout(TIMEOUT, free_vcores.acquire_many(VCORES as u32))
+                .await
+                .expect("the finished task never gave its vcores back")
+                .unwrap();
+
+        handle.abort();
+        assert_eq!(
+            free_while_running, expected_free,
+            "vcores free while a task charged {vcores_consumed} runs on {VCORES} vcores"
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_partition_task_holds_a_permit_per_partition() {
+        // The scheduler fills an idle executor's free vcores with a single task.
+        // If that task held one permit, the executor would report the rest as
+        // free and be handed more work than it has vcores for.
+        assert_free_vcores_while_task_runs(VCORES, 0).await;
+        assert_free_vcores_while_task_runs(3, VCORES - 3).await;
+    }
+
+    #[tokio::test]
+    async fn task_holds_at_least_one_permit() {
+        // A collapse stage is charged one vcore however many partitions it packs,
+        // and a scheduler that predates `vcores_consumed` sends 0.
+        assert_free_vcores_while_task_runs(1, VCORES - 1).await;
+        assert_free_vcores_while_task_runs(0, VCORES - 1).await;
+    }
+
+    #[tokio::test]
+    async fn task_never_waits_for_more_permits_than_the_executor_has() {
+        // Waiting for permits that don't exist would stall the loop for good,
+        // and with it the executor's heartbeat.
+        assert_free_vcores_while_task_runs(10 * VCORES, 0).await;
     }
 }

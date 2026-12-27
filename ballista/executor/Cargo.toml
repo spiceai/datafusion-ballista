@@ -50,7 +50,10 @@ build-binary = [
     "dep:axum",
 ]
 default = ["arrow-ipc-optimizations", "build-binary"]
-spark-compat = ["ballista-core/spark-compat"]
+# Use jemalloc as the executor binary's global allocator instead of mimalloc.
+# Takes precedence over `mimalloc` when both are enabled. Not supported on
+# MSVC targets.
+jemalloc = ["dep:tikv-jemallocator"]
 vortex = ["ballista-core/vortex", "vortex-array", "vortex-ipc"]
 
 [dependencies]
@@ -68,13 +71,14 @@ datafusion = { workspace = true }
 datafusion-proto = { workspace = true }
 futures = { workspace = true }
 log = { workspace = true }
-lru = "0.18"
+lru = "0.19"
 memory-stats = { version = "1.2.0", features = ["always_use_statm"] }
 mimalloc = { workspace = true, optional = true }
 parking_lot = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 sysinfo = { version = "0.38" }
 tempfile = { workspace = true }
+tikv-jemallocator = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["full"] }
 tokio-stream = { workspace = true, features = ["net"] }
 tokio-util = { version = "0.7", features = ["io-util"] }

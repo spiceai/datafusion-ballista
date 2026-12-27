@@ -44,7 +44,7 @@ use datafusion::physical_expr::LexOrdering;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::execution_plan::EmissionType;
-use datafusion::physical_plan::joins::utils::{ColumnIndex, JoinFilter};
+use datafusion::physical_plan::joins::utils::ColumnIndex;
 use datafusion::physical_plan::joins::{
     CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode,
     StreamJoinPartitionMode, SymmetricHashJoinExec,
@@ -140,52 +140,6 @@ pub(crate) fn collect_left_broadcast_safe(join_type: JoinType) -> bool {
             | JoinType::RightAnti
             | JoinType::RightMark
     )
-}
-
-/// Predicate that checks whether the given join type supports input swapping.
-#[deprecated(since = "45.0.0", note = "use JoinType::supports_swap instead")]
-#[allow(dead_code)]
-pub(crate) fn supports_swap(join_type: JoinType) -> bool {
-    join_type.supports_swap()
-}
-
-/// This function returns the new join type we get after swapping the given
-/// join's inputs.
-#[deprecated(since = "45.0.0", note = "use datafusion-functions-nested instead")]
-#[allow(dead_code)]
-pub(crate) fn swap_join_type(join_type: JoinType) -> JoinType {
-    join_type.swap()
-}
-
-/// This function swaps the inputs of the given join operator.
-/// This function is public so other downstream projects can use it
-/// to construct `HashJoinExec` with right side as the build side.
-#[deprecated(since = "45.0.0", note = "use HashJoinExec::swap_inputs instead")]
-pub fn swap_hash_join(
-    hash_join: &HashJoinExec,
-    partition_mode: PartitionMode,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    hash_join.swap_inputs(partition_mode)
-}
-
-/// Swaps inputs of `NestedLoopJoinExec` and wraps it into `ProjectionExec` is required
-#[deprecated(since = "45.0.0", note = "use NestedLoopJoinExec::swap_inputs")]
-#[allow(dead_code)]
-pub(crate) fn swap_nl_join(join: &NestedLoopJoinExec) -> Result<Arc<dyn ExecutionPlan>> {
-    join.swap_inputs()
-}
-
-/// Swaps join sides for filter column indices and produces new `JoinFilter` (if exists).
-#[deprecated(since = "45.0.0", note = "use filter.map(JoinFilter::swap) instead")]
-#[allow(dead_code)]
-fn swap_join_filter(filter: Option<&JoinFilter>) -> Option<JoinFilter> {
-    filter.map(JoinFilter::swap)
-}
-
-#[deprecated(since = "45.0.0", note = "use JoinFilter::swap instead")]
-#[allow(dead_code)]
-pub(crate) fn swap_filter(filter: &JoinFilter) -> JoinFilter {
-    filter.swap()
 }
 
 impl PhysicalOptimizerRule for JoinSelection {
@@ -785,7 +739,7 @@ mod test {
     }
 
     #[test]
-    fn partitioned_null_aware_anti_join_is_not_swapped() {
+    fn null_aware_anti_join_is_not_swapped() {
         use datafusion::{
             common::NullEquality,
             physical_optimizer::PhysicalOptimizerRule,
@@ -797,7 +751,8 @@ mod test {
         // The large left and small right sides would normally be swapped by
         // statistical join selection. Keep this rule aligned with upstream
         // DataFusion: a null-aware anti join retains both its orientation and
-        // its existing partition mode. Distributed lowering happens later.
+        // its existing partition mode. DataFusion only accepts null-aware
+        // joins in `CollectLeft` mode.
         let (big, small) = create_big_and_small();
         let join = Arc::new(
             HashJoinExec::try_new(
@@ -810,7 +765,7 @@ mod test {
                 None,
                 &JoinType::LeftAnti,
                 None,
-                PartitionMode::Partitioned,
+                PartitionMode::CollectLeft,
                 NullEquality::NullEqualsNothing,
                 true,
             )
@@ -825,7 +780,7 @@ mod test {
             .expect("null-aware join should remain a HashJoinExec");
 
         assert_eq!(*hash_join.join_type(), JoinType::LeftAnti);
-        assert_eq!(*hash_join.partition_mode(), PartitionMode::Partitioned);
+        assert_eq!(*hash_join.partition_mode(), PartitionMode::CollectLeft);
         assert!(hash_join.null_aware);
     }
 
@@ -885,7 +840,7 @@ mod test {
                 None,
                 &JoinType::LeftAnti,
                 None,
-                PartitionMode::Partitioned,
+                PartitionMode::CollectLeft,
                 NullEquality::NullEqualsNothing,
                 true,
             )

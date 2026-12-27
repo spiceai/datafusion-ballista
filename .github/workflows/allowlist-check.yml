@@ -38,4 +38,4 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: apache/infrastructure-actions/allowlist-check@main
+      - uses: apache/infrastructure-actions/allowlist-check@90ec8706ef929b0da3f2378e6ef1413606d0d5ca # main

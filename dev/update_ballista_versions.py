@@ -41,8 +41,10 @@ def update_cargo_toml(cargo_toml: str, new_version: str):
         "ballista",
         "ballista-core",
         "ballista-executor",
+        "ballista-flight-sql",
         "ballista-api-types",
         "ballista-history",
+        "ballista-result-service",
         "ballista-scheduler",
         "ballista-cli",
     )
@@ -72,7 +74,9 @@ def update_workspace_cargo_toml(cargo_toml: str, new_version: str):
         "ballista-core",
         "ballista-api-types",
         "ballista-executor",
+        "ballista-flight-sql",
         "ballista-history",
+        "ballista-result-service",
         "ballista-scheduler",
     )
     for ballista_dep in ballista_deps:
@@ -110,8 +114,10 @@ def main():
             "ballista/core",
             "ballista/api-types",
             "ballista/history",
+            "ballista/result-service",
             "ballista/scheduler",
             "ballista/executor",
+            "ballista/flight-sql",
             "ballista/client",
             "benchmarks",
             "examples",

@@ -24,4 +24,4 @@
 
 pub use crate::builder::BallistaBuilder;
 pub use crate::extension::{SessionConfigExt, SessionContextExt};
-//pub use futures::StreamExt;
+pub use ballista_core::config::ExecutionMode;

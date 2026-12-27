@@ -21,17 +21,23 @@ use crate::config::{
     BALLISTA_BROADCAST_JOIN_THRESHOLD_ROWS, BALLISTA_CLIENT_GRPC_MAX_MESSAGE_SIZE,
     BALLISTA_CLIENT_USE_TLS, BALLISTA_COALESCE_ENABLED,
     BALLISTA_COALESCE_MERGED_PARTITION_FACTOR, BALLISTA_COALESCE_SMALL_PARTITION_FACTOR,
-    BALLISTA_COALESCE_TARGET_PARTITION_BYTES,
+    BALLISTA_COALESCE_TARGET_PARTITION_BYTES, BALLISTA_EXECUTION_MODE,
     BALLISTA_HASH_JOIN_MAX_BUILD_PARTITION_BYTES, BALLISTA_JOB_NAME,
-    BALLISTA_SHUFFLE_FORMAT, BALLISTA_SHUFFLE_MEMORY_MODE,
-    BALLISTA_SHUFFLE_READER_FORCE_REMOTE_READ, BALLISTA_SHUFFLE_READER_MAX_REQUESTS,
-    BALLISTA_SHUFFLE_READER_REMOTE_PREFER_FLIGHT, BALLISTA_SHUFFLE_STORAGE_TYPE,
-    BALLISTA_SHUFFLE_STORAGE_URL, BALLISTA_STANDALONE_PARALLELISM, BallistaConfig,
-    ShuffleFormat,
+    BALLISTA_REUSE_EXCHANGE_ENABLED, BALLISTA_SHUFFLE_FORMAT,
+    BALLISTA_SHUFFLE_MEMORY_MODE, BALLISTA_SHUFFLE_READER_FORCE_REMOTE_READ,
+    BALLISTA_SHUFFLE_READER_MAX_REQUESTS, BALLISTA_SHUFFLE_READER_REMOTE_PREFER_FLIGHT,
+    BALLISTA_SHUFFLE_STORAGE_TYPE, BALLISTA_SHUFFLE_STORAGE_URL,
+    BALLISTA_SKEW_JOIN_ADVISORY_PARTITION_BYTES, BALLISTA_SKEW_JOIN_ENABLED,
+    BALLISTA_SKEW_JOIN_PARTITION_THRESHOLD_BYTES,
+    BALLISTA_SKEW_JOIN_SKEWED_PARTITION_FACTOR,
+    BALLISTA_SKEW_JOIN_SMALL_PARTITION_FACTOR, BALLISTA_STANDALONE_PARALLELISM,
+    BallistaConfig, ExecutionMode, ShuffleFormat,
 };
+use crate::execution_plans::plan_algebra::PartitionSliceableResolver;
 use crate::planner::BallistaQueryPlanner;
 use crate::serde::protobuf::KeyValuePair;
 use crate::serde::{BallistaLogicalExtensionCodec, BallistaPhysicalExtensionCodec};
+use crate::utils::redact_config_value;
 use datafusion::common::DFSchemaRef;
 use datafusion::execution::context::{QueryPlanner, SessionConfig, SessionState};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
@@ -60,45 +66,21 @@ use uuid::Uuid;
 pub type EndpointOverrideFn =
     Arc<dyn Fn(Endpoint) -> Result<Endpoint, Box<dyn Error + Send + Sync>> + Send + Sync>;
 
-#[cfg(feature = "spark-compat")]
-use datafusion_spark::{
-    all_default_aggregate_functions as spark_aggregate_functions,
-    all_default_scalar_functions as spark_scalar_functions,
-    all_default_window_functions as spark_window_functions,
-};
-
-/// Returns scalar functions for Ballista (DataFusion defaults + Spark when enabled)
+/// Returns scalar functions for Ballista (DataFusion defaults)
 pub fn ballista_scalar_functions() -> Vec<Arc<ScalarUDF>> {
-    #[allow(unused_mut)]
     let mut functions = all_default_functions();
     functions.append(&mut all_default_nested_functions());
-
-    #[cfg(feature = "spark-compat")]
-    functions.extend(spark_scalar_functions());
-
     functions
 }
 
-/// Returns aggregate functions for Ballista (DataFusion defaults + Spark when enabled)
+/// Returns aggregate functions for Ballista (DataFusion defaults)
 pub fn ballista_aggregate_functions() -> Vec<Arc<AggregateUDF>> {
-    #[allow(unused_mut)]
-    let mut functions = all_default_aggregate_functions();
-
-    #[cfg(feature = "spark-compat")]
-    functions.extend(spark_aggregate_functions());
-
-    functions
+    all_default_aggregate_functions()
 }
 
-/// Returns window functions for Ballista (DataFusion defaults + Spark when enabled)
+/// Returns window functions for Ballista (DataFusion defaults)
 pub fn ballista_window_functions() -> Vec<Arc<WindowUDF>> {
-    #[allow(unused_mut)]
-    let mut functions = all_default_window_functions();
-
-    #[cfg(feature = "spark-compat")]
-    functions.extend(spark_window_functions());
-
-    functions
+    all_default_window_functions()
 }
 
 /// Provides methods which adapt [SessionState]
@@ -145,6 +127,16 @@ pub trait SessionConfigExt {
         codec: Arc<dyn PhysicalExtensionCodec>,
     ) -> SessionConfig;
 
+    /// Sets how custom plan nodes are restricted to a task's partitions.
+    ///
+    /// Used when creating a standalone scheduler from SessionConfig. Setting
+    /// this when not in standalone mode has no effect. Configure the remote scheduler with
+    /// `SchedulerConfig::with_partition_sliceable_resolver` instead.
+    fn with_ballista_partition_sliceable_resolver(
+        self,
+        resolver: Arc<dyn PartitionSliceableResolver>,
+    ) -> SessionConfig;
+
     /// returns [LogicalExtensionCodec] if set
     /// or default ballista codec if not
     fn ballista_logical_extension_codec(&self) -> Arc<dyn LogicalExtensionCodec>;
@@ -152,6 +144,13 @@ pub trait SessionConfigExt {
     /// returns [PhysicalExtensionCodec] if set
     /// or default ballista codec if not
     fn ballista_physical_extension_codec(&self) -> Arc<dyn PhysicalExtensionCodec>;
+
+    /// Returns the resolver for restricting custom plan nodes to a task's partitions.
+    ///
+    /// Returns `None` if not set.
+    fn ballista_partition_sliceable_resolver(
+        &self,
+    ) -> Option<Arc<dyn PartitionSliceableResolver>>;
 
     /// Overrides ballista's [QueryPlanner]
     fn with_ballista_query_planner(
@@ -250,6 +249,13 @@ pub trait SessionConfigExt {
 
     /// Enables or disables adaptive query planning (enabled by default).
     fn with_ballista_adaptive_query_planner(self, enabled: bool) -> Self;
+
+    /// Whether the adaptive planner runs a repeated subplan's stage once
+    fn ballista_reuse_exchange_enabled(&self) -> bool;
+
+    /// Enables or disables running a repeated subplan's stage once under
+    /// adaptive query planning (enabled by default).
+    fn with_ballista_reuse_exchange_enabled(self, enabled: bool) -> Self;
 
     /// Set user defined metadata keys in Ballista gRPC requests
     fn with_ballista_grpc_metadata(self, metadata: HashMap<String, String>) -> Self;
@@ -364,6 +370,43 @@ pub trait SessionConfigExt {
     fn ballista_result_fetch_metrics_callback(
         &self,
     ) -> Option<Arc<dyn ResultFetchMetricsCallback>>;
+
+    /// Returns whether the AQE optimize-skewed-join rule is enabled.
+    fn ballista_skew_join_enabled(&self) -> bool;
+    /// Sets whether the AQE optimize-skewed-join rule is enabled.
+    fn with_ballista_skew_join_enabled(self, enabled: bool) -> Self;
+
+    /// Returns the skewed-partition factor (Spark's
+    /// `skewedPartitionFactor`).
+    fn ballista_skew_join_skewed_partition_factor(&self) -> f64;
+    /// Sets the skewed-partition factor.
+    fn with_ballista_skew_join_skewed_partition_factor(self, factor: f64) -> Self;
+
+    /// Returns the absolute skewed-partition byte threshold
+    /// (Spark's `skewedPartitionThresholdInBytes`).
+    fn ballista_skew_join_partition_threshold_bytes(&self) -> usize;
+    /// Sets the absolute skewed-partition byte threshold.
+    fn with_ballista_skew_join_partition_threshold_bytes(self, bytes: usize) -> Self;
+
+    /// Returns the advisory target sub-shard byte size used by the bin-packer
+    /// when splitting a skewed partition.
+    fn ballista_skew_join_advisory_partition_bytes(&self) -> usize;
+    /// Sets the advisory target sub-shard byte size.
+    fn with_ballista_skew_join_advisory_partition_bytes(self, bytes: usize) -> Self;
+
+    /// Returns the tail-merge factor for the skew-join sub-shard bin-packer.
+    fn ballista_skew_join_small_partition_factor(&self) -> f64;
+    /// Sets the tail-merge factor for the skew-join sub-shard bin-packer.
+    fn with_ballista_skew_join_small_partition_factor(self, factor: f64) -> Self;
+
+    /// Returns how a job's stages exchange data, as an [`ExecutionMode`].
+    ///
+    /// Returns an error if `ballista.execution.mode` is not a valid value.
+    fn ballista_execution_mode(&self) -> datafusion::error::Result<ExecutionMode>;
+    /// Sets how a job's stages exchange data. Defaults to [`ExecutionMode::Staged`].
+    ///
+    /// [`ExecutionMode::Pipelined`] requires a push-staged scheduler.
+    fn with_ballista_execution_mode(self, execution_mode: ExecutionMode) -> Self;
 }
 
 /// [SessionConfigHelperExt] is set of [SessionConfig] extension methods
@@ -579,11 +622,20 @@ impl SessionConfigExt for SessionConfig {
         let extension = BallistaConfigExtensionLogicalCodec::new(codec);
         self.with_extension(Arc::new(extension))
     }
+
     fn with_ballista_physical_extension_codec(
         self,
         codec: Arc<dyn PhysicalExtensionCodec>,
     ) -> SessionConfig {
         let extension = BallistaConfigExtensionPhysicalCodec::new(codec);
+        self.with_extension(Arc::new(extension))
+    }
+
+    fn with_ballista_partition_sliceable_resolver(
+        self,
+        resolver: Arc<dyn PartitionSliceableResolver>,
+    ) -> SessionConfig {
+        let extension = BallistaConfigExtensionPartitionSliceableResolver::new(resolver);
         self.with_extension(Arc::new(extension))
     }
 
@@ -596,6 +648,13 @@ impl SessionConfigExt for SessionConfig {
         self.get_extension::<BallistaConfigExtensionPhysicalCodec>()
             .map(|c| c.codec())
             .unwrap_or_else(|| Arc::new(BallistaPhysicalExtensionCodec::default()))
+    }
+
+    fn ballista_partition_sliceable_resolver(
+        &self,
+    ) -> Option<Arc<dyn PartitionSliceableResolver>> {
+        self.get_extension::<BallistaConfigExtensionPartitionSliceableResolver>()
+            .map(|extension| extension.resolver())
     }
 
     fn with_ballista_query_planner(
@@ -639,6 +698,19 @@ impl SessionConfigExt for SessionConfig {
         &self,
     ) -> Option<Arc<BallistaConfigGrpcEndpoint>> {
         self.get_extension::<BallistaConfigGrpcEndpoint>()
+    }
+
+    fn ballista_execution_mode(&self) -> datafusion::error::Result<ExecutionMode> {
+        self.ballista_config().execution_mode()
+    }
+
+    fn with_ballista_execution_mode(self, execution_mode: ExecutionMode) -> Self {
+        if self.options().extensions.get::<BallistaConfig>().is_some() {
+            self.set_str(BALLISTA_EXECUTION_MODE, &execution_mode.to_string())
+        } else {
+            self.with_option_extension(BallistaConfig::default())
+                .set_str(BALLISTA_EXECUTION_MODE, &execution_mode.to_string())
+        }
     }
 
     ballista_config_option!(
@@ -693,6 +765,12 @@ impl SessionConfigExt for SessionConfig {
         bool,
         adaptive_query_planner_enabled as with_ballista_adaptive_query_planner,
         BALLISTA_ADAPTIVE_PLANNER_ENABLED
+    );
+
+    ballista_config_option!(
+        bool,
+        reuse_exchange_enabled,
+        BALLISTA_REUSE_EXCHANGE_ENABLED
     );
 
     ballista_config_option!(bool, use_tls, BALLISTA_CLIENT_USE_TLS);
@@ -844,6 +922,32 @@ impl SessionConfigExt for SessionConfig {
         self.get_extension::<ResultFetchMetricsCallbackExtension>()
             .map(|ext| ext.callback())
     }
+
+    ballista_config_option!(bool, skew_join_enabled, BALLISTA_SKEW_JOIN_ENABLED);
+
+    ballista_config_option!(
+        f64,
+        skew_join_skewed_partition_factor,
+        BALLISTA_SKEW_JOIN_SKEWED_PARTITION_FACTOR
+    );
+
+    ballista_config_option!(
+        usize,
+        skew_join_partition_threshold_bytes,
+        BALLISTA_SKEW_JOIN_PARTITION_THRESHOLD_BYTES
+    );
+
+    ballista_config_option!(
+        usize,
+        skew_join_advisory_partition_bytes,
+        BALLISTA_SKEW_JOIN_ADVISORY_PARTITION_BYTES
+    );
+
+    ballista_config_option!(
+        f64,
+        skew_join_small_partition_factor,
+        BALLISTA_SKEW_JOIN_SMALL_PARTITION_FACTOR
+    );
 }
 
 impl SessionConfigHelperExt for SessionConfig {
@@ -859,7 +963,10 @@ impl SessionConfigHelperExt for SessionConfig {
                 c.key != "datafusion.sql_parser.enable_options_value_normalization"
             })
             .map(|datafusion::config::ConfigEntry { key, value, .. }| {
-                log::trace!("sending configuration key: `{key}`, value`{value:?}`");
+                log::trace!(
+                    "sending configuration key: `{key}`, value`{:?}`",
+                    value.as_deref().map(|v| redact_config_value(key, v))
+                );
                 KeyValuePair {
                     key: key.to_owned(),
                     value: value.clone(),
@@ -879,14 +986,16 @@ impl SessionConfigHelperExt for SessionConfig {
             match value {
                 Some(value) => {
                     log::trace!(
-                        "setting up configuration key: `{key}`, value: `{value:?}`"
+                        "setting up configuration key: `{key}`, value: `{:?}`",
+                        redact_config_value(key, value)
                     );
                     if let Err(e) = self.options_mut().set(key, value) {
                         // there is not much we can do about this error at the moment.
                         // it used to be warning but it gets very verbose
                         // as even datafusion properties can't be parsed
                         log::debug!(
-                            "could not set configuration key: `{key}`, value: `{value:?}`, reason: {e}"
+                            "could not set configuration key: `{key}`, value: `{:?}`, reason: {e}",
+                            redact_config_value(key, value)
                         )
                     }
                 }
@@ -970,8 +1079,9 @@ impl SessionConfigHelperExt for SessionConfig {
             // boundaries that run as independent tasks, so when the producing
             // operator and the consuming scan land in different stages the
             // filter is never populated across the boundary and the scan blocks
-            // forever. Disable dynamic filter pushdown until Ballista can carry
-            // dynamic filters across stage boundaries.
+            // forever. Keep these local dynamic expressions disabled. Ballista's
+            // opt-in runtime-filter hub transports independent completed join
+            // summaries; it does not populate DataFusion's dynamic expressions.
             //
             // See https://github.com/apache/datafusion-ballista/issues/1375
             .set_bool("datafusion.optimizer.enable_dynamic_filter_pushdown", false)
@@ -1005,6 +1115,22 @@ impl BallistaConfigExtensionPhysicalCodec {
     }
     fn codec(&self) -> Arc<dyn PhysicalExtensionCodec> {
         self.codec.clone()
+    }
+}
+
+/// Wrapper for [SessionConfig] extension
+/// holding [PartitionSliceableResolver] if set
+struct BallistaConfigExtensionPartitionSliceableResolver {
+    resolver: Arc<dyn PartitionSliceableResolver>,
+}
+
+impl BallistaConfigExtensionPartitionSliceableResolver {
+    fn new(resolver: Arc<dyn PartitionSliceableResolver>) -> Self {
+        Self { resolver }
+    }
+
+    fn resolver(&self) -> Arc<dyn PartitionSliceableResolver> {
+        self.resolver.clone()
     }
 }
 
@@ -1317,7 +1443,9 @@ mod test {
     };
 
     use crate::{
-        config::{BALLISTA_JOB_NAME, BallistaConfig},
+        config::{
+            BALLISTA_EXECUTION_MODE, BALLISTA_JOB_NAME, BallistaConfig, ExecutionMode,
+        },
         extension::{SessionConfigExt, SessionConfigHelperExt, SessionStateExt},
     };
 
@@ -1485,6 +1613,37 @@ mod test {
     }
 
     #[test]
+    fn should_round_trip_execution_mode() {
+        let config = SessionConfig::new_with_ballista()
+            .with_ballista_execution_mode(ExecutionMode::Pipelined);
+        assert_eq!(
+            config.ballista_execution_mode().unwrap(),
+            ExecutionMode::Pipelined
+        );
+
+        let config =
+            SessionConfig::new().with_ballista_execution_mode(ExecutionMode::Pipelined);
+        assert_eq!(
+            config.ballista_execution_mode().unwrap(),
+            ExecutionMode::Pipelined
+        );
+
+        let config = SessionConfig::new_with_ballista();
+        assert_eq!(
+            config.ballista_execution_mode().unwrap(),
+            ExecutionMode::Staged
+        );
+    }
+
+    #[test]
+    fn should_error_on_invalid_execution_mode() {
+        // The typed setter cannot store an invalid value, so write the raw key
+        let config = SessionConfig::new_with_ballista()
+            .set_str(BALLISTA_EXECUTION_MODE, "non-existent-execution-mode");
+        assert!(config.ballista_execution_mode().is_err());
+    }
+
+    #[test]
     fn test_ballista_grpc_metadata_interceptor() {
         use std::collections::HashMap;
         use tonic::Request;
@@ -1581,7 +1740,7 @@ mod test {
         );
     }
 
-    // Tests for helper functions that register DataFusion + Spark functions
+    // Tests for helper functions that register DataFusion functions
 
     #[test]
     fn test_ballista_functions_include_datafusion() {
@@ -1609,42 +1768,6 @@ mod test {
         assert!(window_funcs.iter().any(|f| f.name() == "dense_rank"));
     }
 
-    #[test]
-    #[cfg(not(feature = "spark-compat"))]
-    fn test_ballista_functions_without_spark() {
-        use super::{
-            ballista_aggregate_functions, ballista_scalar_functions,
-            ballista_window_functions,
-        };
-
-        // Scalar functions should NOT include Spark functions
-        let scalar_funcs = ballista_scalar_functions();
-        assert!(!scalar_funcs.iter().any(|f| f.name() == "sha1"));
-        assert!(!scalar_funcs.iter().any(|f| f.name() == "expm1"));
-
-        // All function types should have baseline DataFusion functions
-        assert!(!ballista_aggregate_functions().is_empty());
-        assert!(!ballista_window_functions().is_empty());
-    }
-
-    #[test]
-    #[cfg(feature = "spark-compat")]
-    fn test_ballista_functions_with_spark() {
-        use super::{
-            ballista_aggregate_functions, ballista_scalar_functions,
-            ballista_window_functions,
-        };
-
-        // Scalar functions should include Spark functions
-        let scalar_funcs = ballista_scalar_functions();
-        assert!(scalar_funcs.iter().any(|f| f.name() == "sha1"));
-        assert!(scalar_funcs.iter().any(|f| f.name() == "expm1"));
-
-        // All function types should have functions available
-        assert!(!ballista_aggregate_functions().is_empty());
-        assert!(!ballista_window_functions().is_empty());
-    }
-
     #[tokio::test]
     async fn test_ballista_functions_with_session_state() {
         use super::{
@@ -1663,26 +1786,6 @@ mod test {
         assert!(state.scalar_functions().contains_key("abs"));
         assert!(state.aggregate_functions().contains_key("count"));
         assert!(state.window_functions().contains_key("row_number"));
-    }
-
-    #[tokio::test]
-    #[cfg(feature = "spark-compat")]
-    async fn test_ballista_spark_functions_with_session_state() {
-        use super::{
-            ballista_aggregate_functions, ballista_scalar_functions,
-            ballista_window_functions,
-        };
-
-        let state = SessionStateBuilder::new()
-            .with_default_features()
-            .with_scalar_functions(ballista_scalar_functions())
-            .with_aggregate_functions(ballista_aggregate_functions())
-            .with_window_functions(ballista_window_functions())
-            .build();
-
-        // Verify Spark functions are registered in SessionState
-        assert!(state.scalar_functions().contains_key("sha1"));
-        assert!(state.scalar_functions().contains_key("expm1"));
     }
 
     #[test]

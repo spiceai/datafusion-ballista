@@ -185,7 +185,7 @@ class TestBallistaMagicsConnected:
         connected_magics._tables()  # no assertion needed beyond "does not raise"
 
     def test_execute_sql_returns_dataframe(self, connected_magics):
-        """Test executing a SQL query returns a DistributedDataFrame."""
+        """Test executing a SQL query returns a DataFrame."""
         result = connected_magics._execute_sql("SELECT 1 as value")
         assert result is not None
 
@@ -217,12 +217,12 @@ class TestBallistaMagicsConnected:
             assert "SELECT 1" in captured.out
 
     def test_sql_magic_line_returns_dataframe(self, connected_magics):
-        """Test %sql line magic returns a DistributedDataFrame."""
+        """Test %sql line magic returns a DataFrame."""
         result = connected_magics.sql("SELECT 1 as value")
         assert result is not None
 
     def test_sql_magic_cell_returns_dataframe(self, connected_magics):
-        """Test %%sql cell magic returns a DistributedDataFrame."""
+        """Test %%sql cell magic returns a DataFrame."""
         result = connected_magics.sql("", cell="SELECT 1 as value")
         assert result is not None
 
@@ -257,6 +257,18 @@ class TestBallistaMagicsConnected:
         """Test %register csv calls register_csv on context."""
         with patch.object(connected_magics._ctx, "register_csv") as mock_reg:
             connected_magics.register(f"csv my_table {tmp_path}/file.csv")
+            mock_reg.assert_called_once()
+
+    def test_register_json_dispatches(self, connected_magics, tmp_path):
+        """Test %register json calls register_json on context."""
+        with patch.object(connected_magics._ctx, "register_json") as mock_reg:
+            connected_magics.register(f"json my_table {tmp_path}/file.json")
+            mock_reg.assert_called_once()
+
+    def test_register_avro_dispatches(self, connected_magics, tmp_path):
+        """Test %register avro calls register_avro on context."""
+        with patch.object(connected_magics._ctx, "register_avro") as mock_reg:
+            connected_magics.register(f"avro my_table {tmp_path}/file.avro")
             mock_reg.assert_called_once()
 
     def test_register_unsupported_format_raises(self, connected_magics):

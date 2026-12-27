@@ -20,38 +20,12 @@ name: TPC-DS SF1
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.repository }}-${{ github.head_ref || github.sha }}-${{ github.workflow }}
-  cancel-in-progress: true
-
+# Not triggered directly by pull requests or pushes: tpc.yml decides when this
+# runs (merge queue, labelled pull requests, manual) and gates on its result.
+# There is deliberately no `concurrency` block; the caller owns it, and the same
+# group on both would deadlock the two against each other.
 on:
-  push:
-    branches: ["main"]
-    paths:
-      - "ballista/**"
-      - "benchmarks/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-      - ".github/workflows/tpcds.yml"
-      - ".github/actions/setup-builder/**"
-      - ".github/actions/setup-benchmark-builder/**"
-      - "ci/scripts/ballista_cluster.sh"
-      # docs-only changes cannot affect this job; exclusions are applied last
-      - "!**/*.md"
-  pull_request:
-    paths:
-      - "ballista/**"
-      - "benchmarks/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-      - ".github/workflows/tpcds.yml"
-      - ".github/actions/setup-builder/**"
-      - ".github/actions/setup-benchmark-builder/**"
-      - "ci/scripts/ballista_cluster.sh"
-      # docs-only changes cannot affect this job; exclusions are applied last
-      - "!**/*.md"
+  workflow_call:
   workflow_dispatch:
 
 jobs:
@@ -81,7 +55,7 @@ jobs:
             task_args: "-c ballista.scheduler.max_partitions_per_task=4"
             slug: "mpt4"
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
 
@@ -149,7 +123,7 @@ jobs:
         # run still surfaces its scheduler/executor logs — the hang case is
         # exactly when they are most worth having.
         if: ${{ !success() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: tpcds-sf1-cluster-logs-${{ matrix.slug }}
           retention-days: 14

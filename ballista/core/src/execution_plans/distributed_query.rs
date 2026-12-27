@@ -29,7 +29,8 @@ use crate::serde::protobuf::{
     KeyValuePair, PartitionLocation, execute_query_params::Query, execute_query_result,
     job_status, scheduler_grpc_client::SchedulerGrpcClient,
 };
-use crate::serde::protobuf::{ExecutorMetadata, SuccessfulJob};
+use crate::serde::protobuf::{RunningJob, SuccessfulJob};
+use crate::serde::scheduler::PipelinedPartitionLocation;
 use crate::utils::{GrpcClientConfig, create_grpc_client_endpoint};
 use crate::version;
 use datafusion::arrow::datatypes::SchemaRef;
@@ -52,10 +53,12 @@ use datafusion_proto::logical_plan::{
     AsLogicalPlan, DefaultLogicalExtensionCodec, LogicalExtensionCodec,
 };
 use datafusion_proto::physical_plan::{AsExecutionPlan, PhysicalExtensionCodec};
+use futures::stream::BoxStream;
 use futures::{Stream, StreamExt, TryStreamExt};
 use log::{debug, error, info, warn};
 use parking_lot::Mutex;
 use std::fmt::Debug;
+use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
@@ -142,6 +145,26 @@ impl<T: 'static + AsLogicalPlan> DistributedQueryExec<T> {
             metrics: ExecutionPlanMetricsSet::new(),
             job_id: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Returns the Ballista scheduler URL.
+    pub fn scheduler_url(&self) -> &str {
+        &self.scheduler_url
+    }
+
+    /// Returns the Ballista configuration.
+    pub fn config(&self) -> &BallistaConfig {
+        &self.config
+    }
+
+    /// Returns the logical plan to execute.
+    pub fn plan(&self) -> &LogicalPlan {
+        &self.plan
+    }
+
+    /// Returns the session id.
+    pub fn session_id(&self) -> &str {
+        &self.session_id
     }
 
     /// Returns the scheduler job id after the query has been accepted.
@@ -272,59 +295,46 @@ impl<T: 'static + AsLogicalPlan> ExecutionPlan for DistributedQueryExec<T> {
     ) -> Result<SendableRecordBatchStream> {
         assert_eq!(0, partition);
 
-        let mut buf: Vec<u8> = vec![];
-        let plan_message = T::try_from_logical_plan(
+        let query = execute_query_params::<T>(
             &self.plan,
             self.extension_codec.as_ref(),
-        )
-        .map_err(|e| {
-            DataFusionError::Internal(format!("failed to serialize logical plan: {e:?}"))
-        })?;
-        plan_message.try_encode(&mut buf).map_err(|e| {
-            DataFusionError::Execution(format!("failed to encode logical plan: {e:?}"))
-        })?;
-
-        let settings = context
-            .session_config()
-            .options()
-            .entries()
-            .iter()
-            .map(
-                |datafusion::config::ConfigEntry { key, value, .. }| KeyValuePair {
-                    key: key.to_owned(),
-                    value: value.clone(),
-                },
-            )
-            .collect();
-        let operation_id = uuid::Uuid::now_v7().to_string();
-        debug!(
-            "Distributed query with session_id: {}, execution operation_id: {}",
-            self.session_id, operation_id
-        );
-        let query = ExecuteQueryParams {
-            query: Some(Query::LogicalPlan(buf)),
-            settings,
-            session_id: self.session_id.clone(),
-            operation_id,
-        };
+            context.session_config(),
+            self.session_id.clone(),
+        )?;
 
         let metric_row_count = MetricBuilder::new(&self.metrics).output_rows(partition);
         let metric_total_bytes =
             MetricBuilder::new(&self.metrics).counter("transferred_bytes", partition);
 
-        let session_config = context.session_config().clone();
+        let session_config = context.session_config();
 
-        if session_config.ballista_config().client_pull() {
+        // Prefer the BallistaConfig registered on the task's session config.
+        // It can be missing when the task context comes from a session not
+        // set up by Ballista (as seen with Ballista Python), so fall back to
+        // the config this plan was created with.
+        let bc = session_config
+            .options()
+            .extensions
+            .get::<BallistaConfig>()
+            .unwrap_or(&self.config);
+
+        let grpc_config = GrpcClientConfig::from(bc);
+
+        if bc.client_pull() {
             let stream = futures::stream::once(execute_query_pull(
                 self.scheduler_url.clone(),
                 self.session_id.clone(),
                 query,
-                self.config.grpc_client_max_message_size(),
-                GrpcClientConfig::from(&self.config),
+                bc.grpc_client_max_message_size(),
+                grpc_config,
                 Arc::new(self.metrics.clone()),
                 Arc::clone(&self.job_id),
                 partition,
-                session_config,
+                session_config.ballista_grpc_interceptor(),
+                session_config.ballista_override_create_grpc_client_endpoint(),
+                bc.use_tls(),
+                bc.pipelined_registration_timeout(),
+                session_config.ballista_result_fetch_metrics_callback(),
             ))
             .try_flatten()
             .inspect(move |batch| {
@@ -344,12 +354,16 @@ impl<T: 'static + AsLogicalPlan> ExecutionPlan for DistributedQueryExec<T> {
             let stream = futures::stream::once(execute_query_push(
                 self.scheduler_url.clone(),
                 query,
-                self.config.grpc_client_max_message_size(),
-                GrpcClientConfig::from(&self.config),
+                bc.grpc_client_max_message_size(),
+                grpc_config,
                 Arc::new(self.metrics.clone()),
                 Arc::clone(&self.job_id),
                 partition,
-                session_config,
+                session_config.ballista_grpc_interceptor(),
+                session_config.ballista_override_create_grpc_client_endpoint(),
+                bc.use_tls(),
+                bc.pipelined_registration_timeout(),
+                session_config.ballista_result_fetch_metrics_callback(),
             ))
             .try_flatten()
             .inspect(move |batch| {
@@ -380,6 +394,44 @@ impl<T: 'static + AsLogicalPlan> ExecutionPlan for DistributedQueryExec<T> {
     }
 }
 
+/// Builds the job submission request for a logical plan, carrying all
+/// options of `session_config` as settings and a new operation id.
+pub fn execute_query_params<T: 'static + AsLogicalPlan>(
+    plan: &LogicalPlan,
+    extension_codec: &dyn LogicalExtensionCodec,
+    session_config: &SessionConfig,
+    session_id: String,
+) -> Result<ExecuteQueryParams> {
+    let mut buf: Vec<u8> = vec![];
+    let plan_message = T::try_from_logical_plan(plan, extension_codec)
+        .map_err(|e| e.context("failed to serialize logical plan"))?;
+    plan_message
+        .try_encode(&mut buf)
+        .map_err(|e| e.context("failed to encode logical plan"))?;
+
+    let settings = session_config
+        .options()
+        .entries()
+        .iter()
+        .map(
+            |datafusion::config::ConfigEntry { key, value, .. }| KeyValuePair {
+                key: key.to_owned(),
+                value: value.clone(),
+            },
+        )
+        .collect();
+    let operation_id = uuid::Uuid::now_v7().to_string();
+    debug!(
+        "Distributed query with session_id: {session_id}, execution operation_id: {operation_id}"
+    );
+    Ok(ExecuteQueryParams {
+        query: Some(Query::LogicalPlan(buf)),
+        settings,
+        session_id,
+        operation_id,
+    })
+}
+
 /// Submits an already-built physical plan directly to a Ballista scheduler for
 /// distributed execution, bypassing logical plan creation on the scheduler side.
 ///
@@ -395,14 +447,12 @@ pub async fn execute_physical_plan<U: 'static + AsExecutionPlan>(
     session_id: String,
     session_config: SessionConfig,
 ) -> Result<SendableRecordBatchStream> {
-    let plan_message =
-        U::try_from_physical_plan(physical_plan.clone(), codec).map_err(|e| {
-            DataFusionError::Internal(format!("failed to serialize physical plan: {e:?}"))
-        })?;
+    let plan_message = U::try_from_physical_plan(physical_plan.clone(), codec)
+        .map_err(|e| e.context("failed to serialize physical plan"))?;
     let mut buf: Vec<u8> = vec![];
-    plan_message.try_encode(&mut buf).map_err(|e| {
-        DataFusionError::Execution(format!("failed to encode physical plan: {e:?}"))
-    })?;
+    plan_message
+        .try_encode(&mut buf)
+        .map_err(|e| e.context("failed to encode physical plan"))?;
 
     let settings = session_config
         .options()
@@ -423,25 +473,38 @@ pub async fn execute_physical_plan<U: 'static + AsExecutionPlan>(
         operation_id,
     };
 
-    let max_message_size = config.grpc_client_max_message_size();
-    let grpc_config = GrpcClientConfig::from(config);
     let metrics = Arc::new(ExecutionPlanMetricsSet::new());
     let job_id_handle = Arc::new(Mutex::new(None));
     let partition = 0;
 
+    // Prefer the BallistaConfig registered on the task's session config.
+    // It can be missing when the task context comes from a session not
+    // set up by Ballista (as seen with Ballista Python), so fall back to
+    // the config this plan was created with.
+    let bc = session_config
+        .options()
+        .extensions
+        .get::<BallistaConfig>()
+        .unwrap_or(config);
+    let grpc_config = GrpcClientConfig::from(bc);
+
     let stream: std::pin::Pin<Box<dyn Stream<Item = Result<RecordBatch>> + Send>> =
-        if session_config.ballista_config().client_pull() {
+        if bc.client_pull() {
             Box::pin(
                 execute_query_pull(
                     scheduler_url,
                     session_id,
                     query,
-                    max_message_size,
+                    bc.grpc_client_max_message_size(),
                     grpc_config,
                     metrics,
                     job_id_handle,
                     partition,
-                    session_config,
+                    session_config.ballista_grpc_interceptor(),
+                    session_config.ballista_override_create_grpc_client_endpoint(),
+                    bc.use_tls(),
+                    bc.pipelined_registration_timeout(),
+                    session_config.ballista_result_fetch_metrics_callback(),
                 )
                 .await?,
             )
@@ -450,12 +513,16 @@ pub async fn execute_physical_plan<U: 'static + AsExecutionPlan>(
                 execute_query_push(
                     scheduler_url,
                     query,
-                    max_message_size,
+                    bc.grpc_client_max_message_size(),
                     grpc_config,
                     metrics,
                     job_id_handle,
                     partition,
-                    session_config,
+                    session_config.ballista_grpc_interceptor(),
+                    session_config.ballista_override_create_grpc_client_endpoint(),
+                    bc.use_tls(),
+                    bc.pipelined_registration_timeout(),
+                    session_config.ballista_result_fetch_metrics_callback(),
                 )
                 .await?,
             )
@@ -508,6 +575,288 @@ async fn cancel_job(scheduler: &mut SchedulerClient, job_id: &str) {
     }
 }
 
+/// How the client reaches the final stage of a pipelined job.
+#[derive(Clone)]
+struct PipelinedFetch {
+    max_message_size: usize,
+    scheduler_url: String,
+    flight_proxy: Option<FlightProxy>,
+    customize_endpoint: Option<Arc<BallistaConfigGrpcEndpoint>>,
+    use_tls: bool,
+    io_retries_times: u8,
+    io_retry_wait_time_ms: u64,
+    registration_timeout: Duration,
+}
+
+/// Streams a pipelined job's results: every output partition of its final
+/// stage at once, while the job runs. The final stage cannot finish until it
+/// has been read, so the partitions must be read concurrently rather than
+/// one after another.
+///
+/// One connection is opened per executor (or per proxy) and every partition
+/// it serves is multiplexed over it. If `failure` reports that the job
+/// failed, the stream ends with that error. If the stream is dropped before
+/// it ends, the job is cancelled through `scheduler`.
+fn pipelined_results(
+    job_id: JobId,
+    locations: Vec<crate::serde::protobuf::PipelinedPartitionLocation>,
+    fetch: PipelinedFetch,
+    failure: Option<tokio::sync::oneshot::Receiver<String>>,
+    scheduler: Option<SchedulerClient>,
+) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+    let locations = locations
+        .into_iter()
+        .map(|location| {
+            location.try_into().map_err(|e: BallistaError| {
+                DataFusionError::Internal(format!(
+                    "invalid pipelined output location for job {job_id}: {e}"
+                ))
+            })
+        })
+        .collect::<Result<Vec<PipelinedPartitionLocation>>>()?;
+
+    let mut by_endpoint: std::collections::BTreeMap<
+        (String, u16),
+        Vec<PipelinedPartitionLocation>,
+    > = Default::default();
+    for location in locations {
+        let endpoint = get_client_host_port(
+            &location.executor_meta.host,
+            location.executor_meta.port,
+            &fetch.scheduler_url,
+            &fetch.flight_proxy,
+        )?;
+        by_endpoint.entry(endpoint).or_default().push(location);
+    }
+
+    let per_endpoint = by_endpoint
+        .into_iter()
+        .map(move |((host, port), locations)| {
+            let fetch = fetch.clone();
+            futures::stream::once(async move {
+                let client = BallistaClient::try_new(
+                    &host,
+                    port,
+                    fetch.max_message_size,
+                    fetch.use_tls,
+                    fetch.customize_endpoint.clone(),
+                    fetch.io_retries_times,
+                    fetch.io_retry_wait_time_ms,
+                    0,
+                    0,
+                )
+                .await
+                .map_err(BallistaError::into_datafusion)?;
+                let partitions = locations.into_iter().map(move |location| {
+                    let mut client = client.clone();
+                    let timeout = fetch.registration_timeout;
+                    futures::stream::once(async move {
+                        client
+                            .fetch_pipelined_partition(&location, timeout)
+                            .await
+                            .map_err(BallistaError::into_datafusion)
+                    })
+                    .try_flatten()
+                    .boxed()
+                });
+                Ok::<_, DataFusionError>(futures::stream::select_all(partitions))
+            })
+            .try_flatten()
+            .boxed()
+        });
+    let data = futures::stream::select_all(per_endpoint).boxed();
+    Ok(Box::pin(PipelinedResults::new(
+        job_id, data, failure, scheduler,
+    )))
+}
+
+/// How long a pipelined result stream whose fetch failed waits for the job's
+/// own failure, which says better what went wrong.
+const JOB_FAILURE_GRACE: Duration = Duration::from_secs(5);
+
+/// A pipelined job's result stream, cut short with the job's error if the
+/// scheduler reports that it failed, and cancelling the job if it is dropped
+/// before reading every batch, whether early or after a failed fetch.
+struct PipelinedResults {
+    job_id: JobId,
+    /// The fetches of the job's final stage, dropped once the stream ends so
+    /// their connections close.
+    data: Option<BoxStream<'static, Result<RecordBatch>>>,
+    failure: Option<tokio::sync::oneshot::Receiver<String>>,
+    /// A fetch failed: its error, reported unless the job's own failure
+    /// arrives before the deadline.
+    fetch_error: Option<(DataFusionError, std::pin::Pin<Box<tokio::time::Sleep>>)>,
+    /// How long to wait for the job's failure after a fetch fails.
+    failure_grace: Duration,
+    /// Cancels the job when the stream is dropped, unless it is cleared
+    /// because the job has nothing left to cancel: every batch was read, or
+    /// the job failed.
+    scheduler: Option<SchedulerClient>,
+}
+
+impl PipelinedResults {
+    fn new(
+        job_id: JobId,
+        data: BoxStream<'static, Result<RecordBatch>>,
+        failure: Option<tokio::sync::oneshot::Receiver<String>>,
+        scheduler: Option<SchedulerClient>,
+    ) -> Self {
+        Self {
+            job_id,
+            data: Some(data),
+            failure,
+            fetch_error: None,
+            failure_grace: JOB_FAILURE_GRACE,
+            scheduler,
+        }
+    }
+}
+
+impl Stream for PipelinedResults {
+    type Item = Result<RecordBatch>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll;
+        loop {
+            if self.data.is_none() {
+                return Poll::Ready(None);
+            }
+            if let Some(failure) = self.failure.as_mut() {
+                match std::pin::Pin::new(failure).poll(cx) {
+                    Poll::Ready(Ok(reason)) => {
+                        self.data = None;
+                        self.scheduler = None;
+                        let msg = format!("Job {} failed: {reason}", self.job_id);
+                        error!("{msg}");
+                        return Poll::Ready(Some(Err(DataFusionError::Execution(msg))));
+                    }
+                    // The watcher stopped without seeing a failure.
+                    Poll::Ready(Err(_)) => self.failure = None,
+                    Poll::Pending => {}
+                }
+            }
+            let still_watching = self.failure.is_some();
+            if let Some((_, deadline)) = self.fetch_error.as_mut() {
+                if still_watching && deadline.as_mut().poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                self.data = None;
+                let error = self.fetch_error.take().map(|(error, _)| error);
+                return Poll::Ready(error.map(Err));
+            }
+            let Some(data) = self.data.as_mut() else {
+                return Poll::Ready(None);
+            };
+            match data.poll_next_unpin(cx) {
+                // A fetch usually fails because the job did, and the scheduler
+                // cleaned up the producer it read from. The job's error says
+                // why, so give it a moment to arrive.
+                Poll::Ready(Some(Err(error))) if still_watching => {
+                    let deadline = Box::pin(tokio::time::sleep(self.failure_grace));
+                    self.fetch_error = Some((error, deadline));
+                }
+                Poll::Ready(Some(Err(error))) => {
+                    self.data = None;
+                    return Poll::Ready(Some(Err(error)));
+                }
+                Poll::Ready(None) => {
+                    self.data = None;
+                    self.scheduler = None;
+                    return Poll::Ready(None);
+                }
+                other => return other,
+            }
+        }
+    }
+}
+
+impl Drop for PipelinedResults {
+    /// A client that stops reading early, or whose fetch failed, gets no
+    /// more of the job, and its producers would otherwise run on until they
+    /// notice. Cancel it, which frees its vcores at once.
+    fn drop(&mut self) {
+        if let Some(mut scheduler) = self.scheduler.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let job_id = self.job_id.clone();
+            runtime.spawn(async move {
+                info!(
+                    "Result stream of pipelined job {job_id} dropped before its end; cancelling it"
+                );
+                cancel_job(&mut scheduler, job_id.as_str()).await;
+            });
+        }
+    }
+}
+
+/// How often a pipelined job's status is polled for a failure while its
+/// results stream. Slower than the staged client's polling: the stream's
+/// end already says the job succeeded, and a failed fetch waits
+/// [`JOB_FAILURE_GRACE`] for the job's error.
+const PIPELINED_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Runs `watch` in the background and sends the job failure it returns, if
+/// any, to the returned receiver. Stops early once the receiver is dropped.
+fn report_job_failure(
+    watch: impl Future<Output = Option<String>> + Send + 'static,
+) -> tokio::sync::oneshot::Receiver<String> {
+    let (mut tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        tokio::select! {
+            failure = watch => {
+                if let Some(reason) = failure {
+                    let _ = tx.send(reason);
+                }
+            }
+            _ = tx.closed() => {}
+        }
+    });
+    rx
+}
+
+/// Follows the rest of a pushed status stream, reporting the error if the job
+/// fails. Stops quietly when it succeeds or the stream ends.
+fn watch_pushed_status(
+    mut statuses: tonic::Streaming<GetJobStatusResult>,
+) -> tokio::sync::oneshot::Receiver<String> {
+    report_job_failure(async move {
+        while let Some(Ok(item)) = statuses.next().await {
+            match item.status.and_then(|status| status.status) {
+                Some(job_status::Status::Failed(failed)) => return Some(failed.error),
+                Some(job_status::Status::Successful(_)) => return None,
+                _ => {}
+            }
+        }
+        None
+    })
+}
+
+/// Polls a job's status until it finishes, reporting the error if it fails.
+fn watch_pulled_status(
+    mut scheduler: SchedulerClient,
+    job_id: JobId,
+) -> tokio::sync::oneshot::Receiver<String> {
+    report_job_failure(async move {
+        loop {
+            let status = scheduler
+                .get_job_status(GetJobStatusParams {
+                    job_id: job_id.clone().into(),
+                })
+                .await;
+            match status.map(|r| r.into_inner().status.and_then(|s| s.status)) {
+                Ok(Some(job_status::Status::Failed(failed))) => {
+                    return Some(failed.error);
+                }
+                Ok(Some(job_status::Status::Successful(_))) | Err(_) => return None,
+                Ok(_) => tokio::time::sleep(PIPELINED_STATUS_POLL_INTERVAL).await,
+            }
+        }
+    })
+}
+
 /// Client will periodically invoke scheduler to check
 /// job status. There is preconfigured wait period between
 /// pulls, which increases query latency.
@@ -521,15 +870,14 @@ async fn execute_query_pull(
     metrics: Arc<ExecutionPlanMetricsSet>,
     job_id_handle: Arc<Mutex<Option<JobId>>>,
     partition: usize,
-    session_config: SessionConfig,
-) -> Result<impl Stream<Item = Result<RecordBatch>> + Send> {
-    let grpc_interceptor = session_config.ballista_grpc_interceptor();
-    let customize_endpoint =
-        session_config.ballista_override_create_grpc_client_endpoint();
-    let use_tls = session_config.ballista_use_tls();
+    grpc_interceptor: Arc<BallistaGrpcMetadataInterceptor>,
+    customize_endpoint: Option<Arc<BallistaConfigGrpcEndpoint>>,
+    use_tls: bool,
+    registration_timeout: Duration,
+    result_fetch_callback: Option<Arc<dyn ResultFetchMetricsCallback>>,
+) -> Result<BoxStream<'static, Result<RecordBatch>>> {
     let io_retries_times = grpc_config.io_retries_times;
     let io_retry_wait_time_ms = grpc_config.io_retry_wait_time_ms;
-    let result_fetch_callback = session_config.ballista_result_fetch_metrics_callback();
 
     // Capture query submission time for total_query_time_ms
     let query_start_time = std::time::Instant::now();
@@ -607,6 +955,7 @@ async fn execute_query_pull(
         let status = status.and_then(|s| s.status);
         let wait_future = tokio::time::sleep(Duration::from_millis(50));
         let has_status_change = prev_status != status;
+        let running = matches!(status, Some(job_status::Status::Running(_)));
         match status {
             None => {
                 if has_status_change {
@@ -621,6 +970,43 @@ async fn execute_query_pull(
                 }
                 wait_future.await;
                 prev_status = status;
+            }
+            Some(
+                job_status::Status::Running(RunningJob {
+                    pipelined_output_locations,
+                    ..
+                })
+                | job_status::Status::Successful(SuccessfulJob {
+                    pipelined_output_locations,
+                    ..
+                }),
+            ) if !pipelined_output_locations.is_empty() => {
+                // A job that finished before this client saw it running still
+                // serves its results from its final stage until it is cleaned
+                // up, and has nothing left to watch or cancel.
+                info!(
+                    "Pipelined job {job_id} is {}; streaming its results",
+                    if running { "running" } else { "finished" }
+                );
+                let failure = running
+                    .then(|| watch_pulled_status(scheduler.clone(), job_id.clone()));
+                let scheduler = running.then(|| scheduler.clone());
+                break pipelined_results(
+                    job_id,
+                    pipelined_output_locations,
+                    PipelinedFetch {
+                        max_message_size,
+                        scheduler_url,
+                        flight_proxy,
+                        customize_endpoint,
+                        use_tls,
+                        io_retries_times,
+                        io_retry_wait_time_ms,
+                        registration_timeout,
+                    },
+                    failure,
+                    scheduler,
+                );
             }
             Some(job_status::Status::Running(_)) => {
                 if has_status_change {
@@ -690,7 +1076,7 @@ async fn execute_query_pull(
                     futures::stream::once(f).try_flatten()
                 });
 
-                break Ok(futures::stream::iter(streams).flatten());
+                break Ok(futures::stream::iter(streams).flatten().boxed());
             }
         };
     }
@@ -707,15 +1093,14 @@ async fn execute_query_push(
     metrics: Arc<ExecutionPlanMetricsSet>,
     job_id_handle: Arc<Mutex<Option<JobId>>>,
     partition: usize,
-    session_config: SessionConfig,
-) -> Result<impl Stream<Item = Result<RecordBatch>> + Send> {
-    let grpc_interceptor = session_config.ballista_grpc_interceptor();
-    let customize_endpoint =
-        session_config.ballista_override_create_grpc_client_endpoint();
-    let use_tls = session_config.ballista_use_tls();
+    grpc_interceptor: Arc<BallistaGrpcMetadataInterceptor>,
+    customize_endpoint: Option<Arc<BallistaConfigGrpcEndpoint>>,
+    use_tls: bool,
+    registration_timeout: Duration,
+    result_fetch_callback: Option<Arc<dyn ResultFetchMetricsCallback>>,
+) -> Result<BoxStream<'static, Result<RecordBatch>>> {
     let io_retries_times = grpc_config.io_retries_times;
     let io_retry_wait_time_ms = grpc_config.io_retry_wait_time_ms;
-    let result_fetch_callback = session_config.ballista_result_fetch_metrics_callback();
 
     // Capture query submission time for total_query_time_ms
     let query_start_time = std::time::Instant::now();
@@ -797,6 +1182,7 @@ async fn execute_query_push(
         }
         let status = status.and_then(|s| s.status);
         let has_status_change = prev_status != status;
+        let running = matches!(status, Some(job_status::Status::Running(_)));
         match status {
             None => {
                 if has_status_change {
@@ -809,6 +1195,42 @@ async fn execute_query_push(
                     info!("Job {job_id} is queued...");
                 }
                 prev_status = status;
+            }
+            Some(
+                job_status::Status::Running(RunningJob {
+                    pipelined_output_locations,
+                    ..
+                })
+                | job_status::Status::Successful(SuccessfulJob {
+                    pipelined_output_locations,
+                    ..
+                }),
+            ) if !pipelined_output_locations.is_empty() => {
+                // A job that finished before this client saw it running still
+                // serves its results from its final stage until it is cleaned
+                // up, and has nothing left to watch or cancel.
+                info!(
+                    "Pipelined job {job_id} is {}; streaming its results",
+                    if running { "running" } else { "finished" }
+                );
+                let failure = running.then(|| watch_pushed_status(query_status_stream));
+                let scheduler = running.then(|| scheduler.clone());
+                break pipelined_results(
+                    job_id,
+                    pipelined_output_locations,
+                    PipelinedFetch {
+                        max_message_size,
+                        scheduler_url,
+                        flight_proxy,
+                        customize_endpoint,
+                        use_tls,
+                        io_retries_times,
+                        io_retry_wait_time_ms,
+                        registration_timeout,
+                    },
+                    failure,
+                    scheduler,
+                );
             }
             Some(job_status::Status::Running(_)) => {
                 if has_status_change {
@@ -877,14 +1299,15 @@ async fn execute_query_push(
                     futures::stream::once(f).try_flatten()
                 });
 
-                break Ok(futures::stream::iter(streams).flatten());
+                break Ok(futures::stream::iter(streams).flatten().boxed());
             }
         };
     }
 }
 
 fn get_client_host_port(
-    executor_metadata: &ExecutorMetadata,
+    executor_host: &str,
+    executor_port: u16,
     scheduler_url: &str,
     flight_proxy: &Option<FlightProxy>,
 ) -> Result<(String, u16)> {
@@ -918,12 +1341,9 @@ fn get_client_host_port(
         Some(FlightProxy::Local(false)) | None => {
             debug!(
                 "Fetching results from executor: {}:{}",
-                executor_metadata.host, executor_metadata.port
+                executor_host, executor_port
             );
-            Ok((
-                executor_metadata.host.clone(),
-                executor_metadata.port as u16,
-            ))
+            Ok((executor_host.to_owned(), executor_port))
         }
     }
 }
@@ -966,7 +1386,7 @@ async fn fetch_partition(
     let port = metadata.port as u16;
 
     let (client_host, client_port) =
-        get_client_host_port(&metadata, &scheduler_url, &flight_proxy)?;
+        get_client_host_port(host, port, &scheduler_url, &flight_proxy)?;
 
     let mut ballista_client = BallistaClient::try_new(
         client_host.as_str(),
@@ -1017,11 +1437,13 @@ async fn fetch_partition(
 #[cfg(test)]
 mod test {
     use crate::config::BallistaConfig;
+    use crate::execution_plans::UnresolvedShuffleExec;
     use crate::execution_plans::distributed_query::{
-        DistributedQueryExec, check_scheduler_version, execute_query_pull,
+        DistributedQueryExec, PipelinedResults, check_scheduler_version,
+        execute_physical_plan, execute_query_params, execute_query_pull,
         execute_query_push, get_client_host_port, job_submission_request,
     };
-    use crate::extension::SessionConfigExt;
+    use crate::execution_plans::test_util::int32_batch;
     use crate::serde::protobuf::get_job_status_result::FlightProxy;
     use crate::serde::protobuf::scheduler_grpc_server::{
         SchedulerGrpc, SchedulerGrpcServer,
@@ -1029,9 +1451,9 @@ mod test {
     use crate::serde::protobuf::{
         CancelJobParams, CancelJobResult, CleanJobDataParams, CleanJobDataResult,
         CreateUpdateSessionParams, CreateUpdateSessionResult, ExecuteQueryParams,
-        ExecuteQueryResult, ExecuteQuerySuccessResult, ExecutorMetadata,
-        ExecutorStoppedParams, ExecutorStoppedResult, GetCatalogParams, GetCatalogResult,
-        GetJobMetricsParams, GetJobMetricsResult, GetJobStatusParams, GetJobStatusResult,
+        ExecuteQueryResult, ExecuteQuerySuccessResult, ExecutorStoppedParams,
+        ExecutorStoppedResult, GetCatalogParams, GetCatalogResult, GetJobMetricsParams,
+        GetJobMetricsResult, GetJobStatusParams, GetJobStatusResult,
         GetRemoteFunctionsParams, GetRemoteFunctionsResult, HeartBeatParams,
         HeartBeatResult, JobStatus, PollWorkParams, PollWorkResult,
         RegisterExecutorParams, RegisterExecutorResult, RemoveSessionParams,
@@ -1040,14 +1462,21 @@ mod test {
     };
     use crate::utils::GrpcClientConfig;
     use crate::{BALLISTA_VERSION, JobId};
-    use datafusion::logical_expr::LogicalPlan;
+    use datafusion::catalog::MemTable;
+    use datafusion::datasource::provider_as_source;
+    use datafusion::error::DataFusionError;
+    use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder};
     use datafusion::physical_plan::ExecutionPlan;
+    use datafusion::physical_plan::Partitioning;
     use datafusion::physical_plan::displayable;
     use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
     use datafusion::physical_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
     use datafusion::prelude::SessionConfig;
-    use datafusion_proto::protobuf::LogicalPlanNode;
-    use futures::Stream;
+    use datafusion_proto::logical_plan::DefaultLogicalExtensionCodec;
+    use datafusion_proto::physical_plan::DefaultPhysicalExtensionCodec;
+    use datafusion_proto::protobuf::{LogicalPlanNode, PhysicalPlanNode};
+    use futures::stream::BoxStream;
+    use futures::{Stream, StreamExt, TryStreamExt};
     use parking_lot::Mutex;
     use std::pin::Pin;
     use std::sync::Arc;
@@ -1279,7 +1708,11 @@ mod test {
             Arc::new(ExecutionPlanMetricsSet::new()),
             Arc::new(Mutex::new(None)),
             0,
-            SessionConfig::new_with_ballista(),
+            Default::default(),
+            None,
+            false,
+            config.pipelined_registration_timeout(),
+            None,
         )
         .await;
 
@@ -1304,7 +1737,11 @@ mod test {
             Arc::new(ExecutionPlanMetricsSet::new()),
             Arc::new(Mutex::new(None)),
             0,
-            SessionConfig::new_with_ballista(),
+            Default::default(),
+            None,
+            false,
+            config.pipelined_registration_timeout(),
+            None,
         )
         .await;
 
@@ -1321,42 +1758,192 @@ mod test {
         assert_eq!(scheduler.cancelled(), ["push-job"]);
     }
 
+    /// A fetch that fails with `message`, then never yields again.
+    fn failing_fetch(
+        message: &str,
+    ) -> BoxStream<
+        'static,
+        datafusion::error::Result<datafusion::arrow::record_batch::RecordBatch>,
+    > {
+        futures::stream::iter(vec![Err(datafusion::error::DataFusionError::Execution(
+            message.to_owned(),
+        ))])
+        .chain(futures::stream::pending())
+        .boxed()
+    }
+
+    #[tokio::test]
+    async fn pipelined_results_end_with_the_job_failure() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        // Results that never arrive, as when the final stage's producer died.
+        let mut results = PipelinedResults::new(
+            "job".into(),
+            futures::stream::pending::<datafusion::error::Result<_>>().boxed(),
+            Some(rx),
+            None,
+        );
+        tx.send("task 0 of stage 1 failed".to_owned()).unwrap();
+        let err = results.next().await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("Job job failed: task 0"), "{err}");
+        assert!(results.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn pipelined_results_pass_data_through_when_the_job_succeeds() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        // The watcher saw the job succeed and stopped without a failure.
+        drop(tx);
+        let batches = PipelinedResults::new(
+            "job".into(),
+            futures::stream::iter(vec![Ok(int32_batch(&[1])), Ok(int32_batch(&[1]))])
+                .boxed(),
+            Some(rx),
+            None,
+        )
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+        assert_eq!(batches.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn pipelined_results_prefer_the_job_failure_to_a_fetch_error() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        // The job failed and its producers were cleaned up, so the fetch
+        // fails first, with an error that does not say why.
+        let mut results = PipelinedResults::new(
+            "job".into(),
+            failing_fetch("job job has finished on this executor"),
+            Some(rx),
+            None,
+        );
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            tx.send("task 0 of stage 1 failed: divide by zero".to_owned())
+        });
+        let err = results.next().await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("divide by zero"), "{err}");
+        assert!(results.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn pipelined_results_report_a_fetch_error_the_job_does_not_explain() {
+        // The watcher saw the job end without failing.
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        drop(tx);
+        let mut results = PipelinedResults::new(
+            "job".into(),
+            failing_fetch("connection reset"),
+            Some(rx),
+            None,
+        );
+        let err = results.next().await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("connection reset"), "{err}");
+
+        // The watcher has not heard anything within the grace period.
+        let (_tx, rx) = tokio::sync::oneshot::channel::<String>();
+        let mut results = PipelinedResults::new(
+            "job".into(),
+            failing_fetch("connection reset"),
+            Some(rx),
+            None,
+        );
+        results.failure_grace = Duration::from_millis(20);
+        let err = results.next().await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("connection reset"), "{err}");
+        assert!(results.next().await.is_none());
+    }
+
+    async fn scheduler_client(url: String) -> super::SchedulerClient {
+        let channel = tonic::transport::Endpoint::from_shared(url)
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        crate::serde::protobuf::scheduler_grpc_client::SchedulerGrpcClient::with_interceptor(
+            channel,
+            crate::extension::BallistaGrpcMetadataInterceptor::default(),
+        )
+    }
+
+    /// A client that stops reading, or whose fetch failed, gets no more of the
+    /// job, so dropping its result stream before the end cancels the job;
+    /// reading it to the end does not.
+    #[tokio::test]
+    async fn dropping_pipelined_results_early_cancels_the_job() {
+        let scheduler = IncompatibleScheduler::default();
+        let url = scheduler.start().await;
+
+        let finished = PipelinedResults::new(
+            "finished".into(),
+            futures::stream::iter(vec![Ok(int32_batch(&[1]))]).boxed(),
+            None,
+            Some(scheduler_client(url.clone()).await),
+        );
+        assert_eq!(finished.try_collect::<Vec<_>>().await.unwrap().len(), 1);
+
+        let mut abandoned = PipelinedResults::new(
+            "abandoned".into(),
+            futures::stream::iter(vec![Ok(int32_batch(&[1]))])
+                .chain(futures::stream::pending())
+                .boxed(),
+            None,
+            Some(scheduler_client(url.clone()).await),
+        );
+        abandoned.next().await.unwrap().unwrap();
+        drop(abandoned);
+
+        let mut fetch_failed = PipelinedResults::new(
+            "fetch-failed".into(),
+            failing_fetch("connection reset"),
+            None,
+            Some(scheduler_client(url).await),
+        );
+        fetch_failed.next().await.unwrap().unwrap_err();
+        assert!(fetch_failed.next().await.is_none());
+        drop(fetch_failed);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while scheduler.cancelled().len() < 2 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut cancelled = scheduler.cancelled();
+        cancelled.sort();
+        assert_eq!(cancelled, ["abandoned", "fetch-failed"]);
+    }
+
     #[test]
     fn test_client_host_port() {
         let scheduler_host = "scheduler";
         let scheduler_port: u16 = 5000;
 
         let scheduler_url = format!("http://{scheduler_host}:{scheduler_port}");
-        let executor = ExecutorMetadata {
-            id: "test".to_string(),
-            host: "executor".to_string(),
-            port: 12345,
-            grpc_port: 1,
-            specification: None,
-            os_info: None,
-        };
+        let (executor_host, executor_port) = ("executor", 12345_u16);
 
         // no flight proxy -> client should fetch results from executor
         assert_eq!(
-            get_client_host_port(&executor, &scheduler_url, &None).unwrap(),
-            (executor.host.clone(), executor.port as u16)
+            get_client_host_port(executor_host, executor_port, &scheduler_url, &None)
+                .unwrap(),
+            (executor_host.to_string(), executor_port)
         );
 
         // same, no flight proxy
         assert_eq!(
             get_client_host_port(
-                &executor,
+                executor_host,
+                executor_port,
                 &scheduler_url,
                 &Some(FlightProxy::Local(false))
             )
             .unwrap(),
-            (executor.host.clone(), executor.port as u16)
+            (executor_host.to_string(), executor_port)
         );
 
         // embedded flight proxy on scheduler
         assert_eq!(
             get_client_host_port(
-                &executor,
+                executor_host,
+                executor_port,
                 &scheduler_url,
                 &Some(FlightProxy::Local(true))
             )
@@ -1367,7 +1954,8 @@ mod test {
         // external proxy
         assert_eq!(
             get_client_host_port(
-                &executor,
+                executor_host,
+                executor_port,
                 &scheduler_url,
                 &Some(FlightProxy::External("proxy:1234".to_string()))
             )
@@ -1441,6 +2029,70 @@ mod test {
             .unwrap_err();
         assert!(
             err.to_string().contains("has not been executed"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn logical_plan_serialization_error_keeps_its_cause() {
+        let batch = int32_batch(&[1]);
+        let table = MemTable::try_new(batch.schema(), vec![vec![batch]]).unwrap();
+        let plan =
+            LogicalPlanBuilder::scan("t", provider_as_source(Arc::new(table)), None)
+                .unwrap()
+                .build()
+                .unwrap();
+
+        let err = execute_query_params::<LogicalPlanNode>(
+            &plan,
+            &DefaultLogicalExtensionCodec {},
+            &SessionConfig::new(),
+            "session".to_string(),
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(err.find_root(), DataFusionError::NotImplemented(_)),
+            "cause lost: {err:?}"
+        );
+        assert!(
+            err.to_string()
+                .starts_with("failed to serialize logical plan"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn physical_plan_serialization_error_keeps_its_cause() {
+        let schema = int32_batch(&[1]).schema();
+        let plan = Arc::new(UnresolvedShuffleExec::new(
+            1,
+            schema,
+            Partitioning::UnknownPartitioning(1),
+        ));
+
+        let err = execute_physical_plan::<PhysicalPlanNode>(
+            "http://scheduler:50050".to_string(),
+            &BallistaConfig::default(),
+            plan,
+            &DefaultPhysicalExtensionCodec {},
+            "session".to_string(),
+            SessionConfig::new(),
+        )
+        .await
+        .err()
+        .unwrap();
+
+        assert!(
+            matches!(
+                err.find_root(),
+                DataFusionError::Internal(msg) if !msg.starts_with("failed to serialize")
+            ),
+            "cause lost: {err:?}"
+        );
+        assert!(
+            err.to_string()
+                .starts_with("failed to serialize physical plan"),
             "unexpected error: {err}"
         );
     }

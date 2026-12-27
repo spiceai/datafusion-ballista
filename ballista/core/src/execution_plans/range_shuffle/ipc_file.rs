@@ -57,7 +57,10 @@ use log::{debug, error};
 
 use crate::error::{BallistaError, Result};
 use crate::serde::scheduler::PartitionStats;
-use crate::utils::{create_write_options, run_blocking_io, write_batches_blocking};
+use crate::utils::{
+    compact_sparse_view_columns, create_write_options, run_blocking_io,
+    write_batches_blocking,
+};
 
 /// Leading bytes of an Arrow IPC file: the `ARROW1` magic plus two padding
 /// bytes. An IPC stream opens with a continuation marker instead, so the two
@@ -235,7 +238,7 @@ where
         move |(writer, batches_written): &mut (FileWriter<BufWriter<File>>, usize),
               batch: &RecordBatch| {
             let timer = write_metric.timer();
-            writer.write(batch)?;
+            writer.write(&compact_sparse_view_columns(batch.clone())?)?;
             *batches_written += 1;
             timer.done();
             Ok(())
@@ -290,30 +293,14 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::array::{DictionaryArray, Int32Array, StringArray};
+    use crate::execution_plans::test_util::{key_payload_batch, write_ipc_stream};
+    use datafusion::arrow::array::{AsArray, DictionaryArray, StringViewArray};
     use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Schema};
-    use datafusion::arrow::ipc::writer::StreamWriter;
     use datafusion::arrow::ipc::{Message, root_as_message};
     use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder};
     use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
     use std::sync::Arc;
     use tempfile::tempdir;
-
-    fn batch(values: &[i32]) -> RecordBatch {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("k", DataType::Int32, false),
-            Field::new("payload", DataType::Utf8, false),
-        ]));
-        let payload: Vec<String> = values.iter().map(|v| format!("row-{v}")).collect();
-        RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(Int32Array::from(values.to_vec())),
-                Arc::new(StringArray::from(payload)),
-            ],
-        )
-        .unwrap()
-    }
 
     /// Decode the IPC message occupying `[start, end)`, the way a reader
     /// issuing a range request over just those bytes would have to.
@@ -354,7 +341,11 @@ mod tests {
     async fn record_offsets_address_decodable_batches() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("data-0.arrow");
-        let batches = vec![batch(&[1, 2, 3]), batch(&[4, 5]), batch(&[6, 7, 8, 9])];
+        let batches = vec![
+            key_payload_batch(&[1, 2, 3]),
+            key_payload_batch(&[4, 5]),
+            key_payload_batch(&[6, 7, 8, 9]),
+        ];
 
         let (_, layout) = write_batches(&path, batches.clone()).await;
 
@@ -435,7 +426,11 @@ mod tests {
     async fn layout_matches_what_the_reader_sees() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("data-0.arrow");
-        let batches = vec![batch(&[1, 2]), batch(&[3]), batch(&[4, 5, 6])];
+        let batches = vec![
+            key_payload_batch(&[1, 2]),
+            key_payload_batch(&[3]),
+            key_payload_batch(&[4, 5, 6]),
+        ];
 
         let (_, layout) = write_batches(&path, batches.clone()).await;
 
@@ -445,6 +440,39 @@ mod tests {
         assert_eq!(read_back, batches, "round trip must preserve the batches");
     }
 
+    /// A sort can emit rows that still hold the data buffers of every row
+    /// they were merged from. The IPC writer serializes whole data buffers, so
+    /// the file has to be written from compacted columns.
+    #[tokio::test]
+    async fn writes_only_referenced_view_bytes() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("data-0.arrow");
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            DataType::Utf8View,
+            false,
+        )]));
+        let strings = StringViewArray::from_iter_values(
+            (0..1000).map(|i| format!("a string too long to inline {i:04}")),
+        );
+        // 2 rows backed by a data buffer that holds all 1000 strings
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(strings)])
+            .unwrap()
+            .slice(10, 2);
+
+        write_batches(&path, vec![batch.clone()]).await;
+
+        let read_back: Vec<RecordBatch> =
+            open_ipc_file(&path).unwrap().map(|b| b.unwrap()).collect();
+        assert_eq!(read_back, vec![batch.clone()]);
+        let written = read_back[0].column(0).as_string_view();
+        let written_bytes: usize = written.data_buffers().iter().map(|b| b.len()).sum();
+        assert_eq!(
+            written_bytes,
+            batch.column(0).as_string_view().total_buffer_bytes_used()
+        );
+    }
+
     /// Format detection decides which reader opens a shuffle file, so it has
     /// to separate the two IPC formats and not merely detect "some arrow".
     #[test]
@@ -452,16 +480,13 @@ mod tests {
         let dir = tempdir().unwrap();
         let as_file = dir.path().join("file.arrow");
         let as_stream = dir.path().join("stream.arrow");
-        let batches = vec![batch(&[1, 2, 3])];
+        let batches = vec![key_payload_batch(&[1, 2, 3])];
 
         tokio::runtime::Runtime::new()
             .unwrap()
             .block_on(write_batches(&as_file, batches.clone()));
 
-        let out = File::create(&as_stream).unwrap();
-        let mut writer = StreamWriter::try_new(out, &batches[0].schema()).unwrap();
-        writer.write(&batches[0]).unwrap();
-        writer.finish().unwrap();
+        write_ipc_stream(&as_stream, &batches);
 
         assert!(is_ipc_file(&as_file), "IPC file must be detected");
         assert!(!is_ipc_file(&as_stream), "IPC stream must not be");
@@ -487,7 +512,7 @@ mod tests {
 
         let dir = tempdir().unwrap();
         let path = dir.path().join("data-0.arrow");
-        let input = batch(&[1, 2, 3]);
+        let input = key_payload_batch(&[1, 2, 3]);
         let schema = input.schema();
         let task = tokio::spawn(permit.run(async move {
             let metrics = ExecutionPlanMetricsSet::new();

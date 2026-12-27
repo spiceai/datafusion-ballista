@@ -47,6 +47,9 @@ impl RemoteFunctionSerializeExt for SessionContext {
 
             let f = self.udf(&udf).expect("Must find defined UDF");
             let signature = f.signature();
+            // `get_representative_types` returns logical types, which would drop
+            // the Arrow encodings (`Utf8View`, `LargeUtf8`) clients see here.
+            #[expect(deprecated)]
             let signatures = signature
                 .type_signature
                 .get_example_types()

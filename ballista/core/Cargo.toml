@@ -44,13 +44,12 @@ rustc-args = ["--cfg", "docsrs"]
 arrow-ipc-optimizations = []
 # `object_store` is a required dependency in the Spice fork (object-store
 # shuffle storage and the always-compiled `object_store` module), so it is not
-# listed here.
+# listed here. So is `lru`, which that module's store cache uses.
 build-binary = ["clap"]
 default = ["arrow-ipc-optimizations"]
 docsrs = []
 # Used for testing ONLY: causes all values to hash to the same value (test for collisions)
 force_hash_collisions = ["datafusion/force_hash_collisions"]
-spark-compat = ["dep:datafusion-spark"]
 utoipa = ["dep:utoipa"]
 # Spice fork: Vortex shuffle format.
 vortex = [
@@ -71,9 +70,10 @@ dashmap = { workspace = true }
 datafusion = { workspace = true }
 datafusion-proto = { workspace = true }
 datafusion-proto-common = { workspace = true }
-datafusion-spark = { workspace = true, optional = true, features = ["datafusion"] }
+datasketches = { workspace = true }
 futures = { workspace = true }
 log = { workspace = true }
+lru = "0.19"
 md-5 = { version = "^0.10.0" }
 object_store = { workspace = true, features = ["aws", "azure", "http"] }
 parking_lot = { workspace = true }
@@ -82,7 +82,7 @@ pin-project-lite = "0.2"
 prost = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream = { workspace = true, features = ["net"] }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
@@ -99,7 +99,7 @@ vortex-session = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+tokio = { workspace = true, features = ["io-util", "rt-multi-thread", "test-util"] }
 
 [build-dependencies]
 rustc_version = "0.4.1"

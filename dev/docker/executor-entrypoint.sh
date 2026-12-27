@@ -19,4 +19,7 @@
 
 set -e
 
-/root/ballista-executor "$@"
+mkdir -p /work
+
+# exec, so SIGTERM reaches the executor and starts its drain.
+exec /root/ballista-executor "$@"

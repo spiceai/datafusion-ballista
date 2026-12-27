@@ -15,33 +15,36 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::fetch::ResultFetch;
+use crate::rest::find_stage;
 use nix::fcntl::{Flock, FlockArg};
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
-/// Reserve `N` free TCP ports by binding each to :0, releasing them only once
-/// every port has been read.
+/// Reserve `N` free TCP ports that are not in `taken`, and add them to `taken`.
 ///
-/// Holding all `N` listeners is what makes the ports distinct from each other.
-/// Releasing each before taking the next lets the kernel hand the same number
-/// back, and a caller that asked for two ports then gives its child one port
-/// for two servers: the second bind fails `AddrInUse` and the child exits
-/// during startup.
-///
-/// Still racy against the rest of the machine, which is adequate here: the
-/// child binds within milliseconds and the tests are the only thing running.
-fn free_ports<const N: usize>() -> [u16; N] {
-    let listeners: [TcpListener; N] = std::array::from_fn(|_| {
-        TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port")
-    });
-    listeners
-        .each_ref()
-        .map(|listener| listener.local_addr().expect("local addr").port())
+/// All listeners are held until every port has been read, so the ports of one
+/// call are distinct. `taken` keeps them distinct across calls: a child binds
+/// its ports only after this returns, so a later call could otherwise be handed
+/// a port the earlier child has not bound yet.
+fn reserve_ports<const N: usize>(taken: &mut HashSet<u16>) -> [u16; N] {
+    let mut held = Vec::new();
+    let mut fresh = Vec::with_capacity(N);
+    while fresh.len() < N {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().expect("local addr").port();
+        if taken.insert(port) {
+            fresh.push(port);
+        }
+        held.push(listener);
+    }
+    fresh.try_into().expect("exactly N ports")
 }
 
 /// Open a child process log file for append.
@@ -56,11 +59,21 @@ fn open_log(path: &Path) -> std::io::Result<File> {
 
 /// Locate a binary built by this crate.
 ///
-/// Binaries land in `<target>/<profile>/`, while the test executable sits
-/// somewhere below that directory: in `deps/`, or deeper under Cargo's
-/// per-package build directory. So the binary is looked up in each ancestor of
-/// the test executable, which finds it for any profile and either layout, and
-/// honours `CARGO_TARGET_DIR`.
+/// The profile directory is taken from the running test executable
+/// (`<target>/<profile>/deps/<test>`) rather than inferred from the profile's
+/// settings. Inferring it from `cfg!(debug_assertions)` only works for the
+/// stock `dev` and `release` profiles: CI builds under `--profile ci`, which
+/// inherits `dev` but turns debug assertions off, so the binaries land in
+/// `target/ci/` while the inference points at `target/release/`. Deriving the
+/// directory from `current_exe` is correct for any profile and honours
+/// `CARGO_TARGET_DIR` for free.
+///
+/// The depth of the test executable below the profile directory depends on
+/// Cargo's build-dir layout: `<target>/<profile>/deps/<test>` in the old
+/// layout, `<target>/<profile>/build/<pkg>/<hash>/.../<test>` in the new one
+/// (the default since Rust 1.100). Final binaries are uplifted to
+/// `<target>/<profile>/` in both, so walk up from the test executable and take
+/// the first ancestor directory that holds the binary.
 fn binary(name: &str) -> PathBuf {
     let exe = std::env::current_exe().expect("locate the test executable");
     let file_name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
@@ -97,6 +110,8 @@ pub struct TestClusterBuilder {
     stage_max_failures: usize,
     concurrent_tasks: usize,
     no_executors_grace_seconds: u64,
+    graceful_shutdown_timeout_seconds: u64,
+    result_fetch: Option<ResultFetch>,
 }
 
 impl Default for TestClusterBuilder {
@@ -113,6 +128,9 @@ impl Default for TestClusterBuilder {
             // Ballista's default is 30s. A short grace makes the total-loss
             // scenario fail the job a second or so after the reap.
             no_executors_grace_seconds: 1,
+            // Let test timeouts bound shutdown so slow CI can finish draining.
+            graceful_shutdown_timeout_seconds: 0,
+            result_fetch: None,
         }
     }
 }
@@ -148,6 +166,12 @@ impl TestClusterBuilder {
         self
     }
 
+    /// Fetches results this way, instead of directly from the executors.
+    pub fn result_fetch(mut self, mode: ResultFetch) -> Self {
+        self.result_fetch = Some(mode);
+        self
+    }
+
     pub async fn start(self) -> Result<TestCluster, String> {
         // Held for the cluster's whole lifetime, so only one cluster exists in
         // this process at a time. `--test-threads=1` gives the same guarantee,
@@ -173,7 +197,52 @@ impl TestClusterBuilder {
         let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
         let log_dir = temp.path().join("logs");
         std::fs::create_dir_all(&log_dir).map_err(|e| e.to_string())?;
-        let [scheduler_port] = free_ports();
+        // Clients here can reach the executors, so they fetch directly unless
+        // a test or the environment picks another mode.
+        let result_fetch = match self.result_fetch {
+            Some(mode) => mode,
+            None => ResultFetch::forced_or(ResultFetch::Direct, &ResultFetch::ALL)?,
+        };
+        eprintln!("chaos cluster fetches results via {result_fetch}");
+        let result_service_enabled = result_fetch == ResultFetch::ResultService;
+
+        // Every port handed to a process of this cluster goes through
+        // `assigned_ports`, so the scheduler, the result service and each
+        // executor get distinct ports — see `reserve_ports`.
+        let mut assigned_ports = HashSet::new();
+        let (scheduler_port, result_service_port) = if result_service_enabled {
+            let [scheduler_port, rs_port] = reserve_ports(&mut assigned_ports);
+            (scheduler_port, Some(rs_port))
+        } else {
+            let [scheduler_port] = reserve_ports(&mut assigned_ports);
+            (scheduler_port, None)
+        };
+
+        // Start the result service before the scheduler, so the advertised
+        // endpoint is live by the time a client first fetches results.
+        let result_service = match result_service_port {
+            Some(port) => {
+                let log = log_dir.join("result-service.log");
+                let stdout = open_log(&log).map_err(|e| {
+                    format!("open result-service log {}: {e}", log.display())
+                })?;
+                let stderr = open_log(&log).map_err(|e| {
+                    format!("open result-service log {}: {e}", log.display())
+                })?;
+                let child = Command::new(binary("chaos-result-service"))
+                    .env("CHAOS_RESULT_SERVICE_PORT", port.to_string())
+                    .env(
+                        "RUST_LOG",
+                        std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into()),
+                    )
+                    .stdout(Stdio::from(stdout))
+                    .stderr(Stdio::from(stderr))
+                    .spawn()
+                    .map_err(|e| format!("spawn result service: {e}"))?;
+                Some(child)
+            }
+            None => None,
+        };
 
         let scheduler_log = log_dir.join("scheduler.log");
         let scheduler_stdout = open_log(&scheduler_log).map_err(|e| {
@@ -207,11 +276,24 @@ impl TestClusterBuilder {
                 self.no_executors_grace_seconds.to_string(),
             )
             .env(
+                "CHAOS_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS",
+                self.graceful_shutdown_timeout_seconds.to_string(),
+            )
+            .env(
                 "RUST_LOG",
                 std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into()),
             )
             .stdout(Stdio::from(scheduler_stdout))
             .stderr(Stdio::from(scheduler_stderr));
+        if let Some(port) = result_service_port {
+            scheduler.env(
+                "CHAOS_ADVERTISE_FLIGHT_ENDPOINT",
+                format!("127.0.0.1:{port}"),
+            );
+        }
+        if result_fetch == ResultFetch::SchedulerProxy {
+            scheduler.env("CHAOS_EMBEDDED_FLIGHT_PROXY", "true");
+        }
         let scheduler = scheduler
             .spawn()
             .map_err(|e| format!("spawn scheduler: {e}"))?;
@@ -219,7 +301,11 @@ impl TestClusterBuilder {
         let mut cluster = TestCluster {
             scheduler,
             scheduler_port,
+            result_service,
+            result_service_port,
+            result_fetch,
             executors: Vec::new(),
+            assigned_ports,
             temp,
             log_dir,
             builder: self,
@@ -227,6 +313,12 @@ impl TestClusterBuilder {
             _cluster_lock: cluster_lock,
             _machine_lock: machine_lock,
         };
+
+        // Fail fast if the result service crashed on startup, rather than letting
+        // it surface later as an opaque result-fetch error.
+        if cluster.result_service.is_some() {
+            cluster.await_result_service_ready().await?;
+        }
 
         // Executors dial the scheduler over gRPC the moment they start. If they
         // are spawned before the scheduler has bound its port, some of them get
@@ -249,7 +341,15 @@ impl TestClusterBuilder {
 pub struct TestCluster {
     scheduler: Child,
     scheduler_port: u16,
+    /// The result service process, if results go through one.
+    result_service: Option<Child>,
+    /// The port the result service listens on, mirrored from `result_service`.
+    result_service_port: Option<u16>,
+    result_fetch: ResultFetch,
     pub(crate) executors: Vec<ExecutorHandle>,
+    /// Every port handed to a process of this cluster so far, including those
+    /// of executors that have since died. See [`reserve_ports`].
+    assigned_ports: HashSet<u16>,
     temp: tempfile::TempDir,
     log_dir: PathBuf,
     builder: TestClusterBuilder,
@@ -304,6 +404,11 @@ impl TestCluster {
         format!("http://127.0.0.1:{}", self.scheduler_port)
     }
 
+    /// How clients fetch results from this cluster.
+    pub fn result_fetch(&self) -> ResultFetch {
+        self.result_fetch
+    }
+
     /// The shared directory for fixtures and fault budgets. Every executor can
     /// read it, which is what makes the fault budget cluster-wide.
     pub fn shared_dir(&self) -> &std::path::Path {
@@ -318,9 +423,11 @@ impl TestCluster {
     }
 
     pub(crate) fn spawn_executor(&mut self, index: usize) -> Result<(), String> {
-        // One call, so the two are guaranteed distinct: the executor binds
-        // its flight server to `port` and its gRPC server to `grpc_port`.
-        let [port, grpc_port] = free_ports();
+        // The executor binds its flight server to `port` and its gRPC server
+        // to `grpc_port`. Both are distinct from each other and from every
+        // port already given to this cluster, including those of an executor
+        // spawned a moment ago that may not have bound its ports yet.
+        let [port, grpc_port] = reserve_ports(&mut self.assigned_ports);
         let work_dir = self.temp.path().join(format!("executor-{index}"));
         std::fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
 
@@ -346,6 +453,10 @@ impl TestCluster {
             .env("CHAOS_WORK_DIR", work_dir.display().to_string())
             .env("CHAOS_HEARTBEAT_SECONDS", "1")
             .env(
+                "CHAOS_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS",
+                self.builder.graceful_shutdown_timeout_seconds.to_string(),
+            )
+            .env(
                 "RUST_LOG",
                 std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into()),
             )
@@ -370,6 +481,40 @@ impl TestCluster {
             });
         }
         Ok(())
+    }
+
+    /// Waits until the result service accepts TCP connections, or fails with its
+    /// log tail if it has exited.
+    async fn await_result_service_ready(&mut self) -> Result<(), String> {
+        let Some(port) = self.result_service_port else {
+            return Ok(());
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let exited = self
+                .result_service
+                .as_mut()
+                .and_then(|c| c.try_wait().ok().flatten());
+            if let Some(status) = exited {
+                return Err(format!(
+                    "result service exited before becoming ready: {status}\n{}",
+                    self.log_tails()
+                ));
+            }
+            if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(format!(
+                    "timed out waiting for result service to accept connections\n{}",
+                    self.log_tails()
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     /// Block until the scheduler is accepting REST/gRPC connections.
@@ -429,7 +574,7 @@ impl TestCluster {
 
     /// The last lines of every child process log, for timeout diagnostics.
     pub fn log_tails(&self) -> String {
-        let mut out = String::new();
+        let mut out = format!("result fetch: {}\n", self.result_fetch);
         let mut paths: Vec<PathBuf> = std::fs::read_dir(&self.log_dir)
             .map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).collect())
             .unwrap_or_default();
@@ -489,6 +634,34 @@ impl TestCluster {
         crate::rest::stages(&self.client, &self.rest_url(), job_id).await
     }
 
+    /// The ids of every job the scheduler currently lists, in any state, in
+    /// the order the jobs started.
+    ///
+    /// For scenarios where one query runs several jobs (a `DataFrame::cache()`
+    /// build, its read, a rebuild), so "the running job" is ambiguous.
+    pub async fn job_ids(&self) -> Result<Vec<String>, String> {
+        crate::rest::job_ids(&self.client, &self.rest_url()).await
+    }
+
+    /// Index of the executor holding `job_id`'s final-stage output: the
+    /// highest-numbered stage directory among the executors' work dirs. For a
+    /// single-partition final stage that is exactly one executor.
+    pub fn executor_with_final_output(&self, job_id: &str) -> Option<usize> {
+        self.executors
+            .iter()
+            .enumerate()
+            .flat_map(|(index, executor)| {
+                std::fs::read_dir(executor.work_dir.join(job_id))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter_map(|entry| entry.file_name().to_str()?.parse::<usize>().ok())
+                    .map(move |stage_id| (stage_id, index))
+            })
+            .max()
+            .map(|(_, index)| index)
+    }
+
     /// Block until `stage_id` has at least one task in state Running.
     ///
     /// This is what lets a kill land *while the stage is genuinely executing*,
@@ -498,8 +671,14 @@ impl TestCluster {
         job_id: &str,
         stage_id: usize,
     ) -> Result<(), String> {
-        self.await_stage_task_state(job_id, stage_id, "Running")
-            .await
+        crate::rest::await_stage_task_state(
+            &self.client,
+            &self.rest_url(),
+            job_id,
+            stage_id,
+            "Running",
+        )
+        .await
     }
 
     /// Block until any task in any stage is Running.
@@ -510,6 +689,22 @@ impl TestCluster {
     /// somewhere. Used where the scenario only needs a kill to land mid-flight.
     pub async fn await_any_stage_running(&self, job_id: &str) -> Result<(), String> {
         crate::rest::await_any_stage_running(&self.client, &self.rest_url(), job_id).await
+    }
+
+    /// Block until `stage_id` has at least one task in state Successful.
+    pub async fn await_stage_task_successful(
+        &self,
+        job_id: &str,
+        stage_id: usize,
+    ) -> Result<(), String> {
+        crate::rest::await_stage_task_state(
+            &self.client,
+            &self.rest_url(),
+            job_id,
+            stage_id,
+            "Successful",
+        )
+        .await
     }
 
     /// Block until every task in `stage_id` is Successful.
@@ -536,34 +731,6 @@ impl TestCluster {
                 return Err(format!("timed out waiting for stage {stage_id} to succeed"));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-
-    async fn await_stage_task_state(
-        &self,
-        job_id: &str,
-        stage_id: usize,
-        state: &str,
-    ) -> Result<(), String> {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            let stages = self.stages(job_id).await?;
-            if let Some(stage) = find_stage(&stages, stage_id)
-                && let Some(tasks) = stage.get("tasks").and_then(|t| t.as_array())
-            {
-                let hit = tasks
-                    .iter()
-                    .any(|t| t.get("status").and_then(|s| s.as_str()) == Some(state));
-                if hit {
-                    return Ok(());
-                }
-            }
-            if Instant::now() > deadline {
-                return Err(format!(
-                    "timed out waiting for a {state} task in stage {stage_id}"
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
 
@@ -609,6 +776,79 @@ impl TestCluster {
         Ok(())
     }
 
+    /// Request graceful shutdown of the scheduler without waiting, so a client
+    /// can keep streaming.
+    pub fn terminate_scheduler(&self) -> Result<(), String> {
+        use nix::sys::signal::{Signal, kill};
+        use nix::unistd::Pid;
+
+        let pid = self.scheduler.id();
+        kill(Pid::from_raw(pid as i32), Signal::SIGTERM).map_err(|e| e.to_string())
+    }
+
+    /// Block until the scheduler's `/readyz` fails, which it does as soon as it
+    /// starts draining after SIGTERM. New jobs are refused from then on.
+    pub async fn await_scheduler_not_ready(&self) -> Result<(), String> {
+        let url = format!("{}/readyz", self.rest_url());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Ok(response) = self.client.get(&url).send().await
+                && response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
+            {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(format!("scheduler stayed ready\n{}", self.log_tails()));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    pub async fn await_scheduler_exit(&mut self) -> Result<ExitStatus, String> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = self.scheduler.try_wait().map_err(|e| e.to_string())? {
+                return Ok(status);
+            }
+            if Instant::now() > deadline {
+                return Err(format!("scheduler did not exit\n{}", self.log_tails()));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Request graceful shutdown without waiting, so a client can keep streaming.
+    pub fn terminate_executor(&self, index: usize) -> Result<(), String> {
+        use nix::sys::signal::{Signal, kill};
+        use nix::unistd::Pid;
+
+        let pid = self.executors[index].child.id();
+        kill(Pid::from_raw(pid as i32), Signal::SIGTERM).map_err(|e| e.to_string())
+    }
+
+    pub async fn await_executor_exit(
+        &mut self,
+        index: usize,
+    ) -> Result<ExitStatus, String> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = self.executors[index]
+                .child
+                .try_wait()
+                .map_err(|e| e.to_string())?
+            {
+                return Ok(status);
+            }
+            if Instant::now() > deadline {
+                return Err(format!(
+                    "executor {index} did not exit\n{}",
+                    self.log_tails()
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     pub async fn await_successful_shuffle_output(
         &self,
         job_id: &str,
@@ -639,7 +879,8 @@ impl TestCluster {
         }
     }
 
-    fn executor_with_shuffle_output(
+    /// The index of an executor holding shuffle output of `stage_id`.
+    pub fn executor_with_shuffle_output(
         &self,
         job_id: &str,
         stage_id: usize,
@@ -664,13 +905,6 @@ impl TestCluster {
     pub fn executor_is_alive(&mut self, index: usize) -> bool {
         matches!(self.executors[index].child.try_wait(), Ok(None))
     }
-}
-
-/// Stage ids come back from the REST API as strings.
-fn find_stage(stages: &serde_json::Value, stage_id: usize) -> Option<&serde_json::Value> {
-    stages.get("stages")?.as_array()?.iter().find(|s| {
-        s.get("stage_id").and_then(|v| v.as_str()) == Some(stage_id.to_string().as_str())
-    })
 }
 
 fn dir_has_entries(path: &Path) -> bool {
@@ -725,6 +959,10 @@ impl Drop for TestCluster {
         }
         let scheduler_log = self.log_dir.join("scheduler.log");
         reap(&mut self.scheduler, &scheduler_log);
+        let result_service_log = self.log_dir.join("result-service.log");
+        if let Some(result_service) = self.result_service.as_mut() {
+            reap(result_service, &result_service_log);
+        }
     }
 }
 
@@ -743,11 +981,33 @@ mod tests {
     /// reserving the ports one at a time, which is what allows a repeat.
     #[test]
     fn ports_reserved_together_are_distinct() {
-        let ports = free_ports::<16>();
+        let ports: [u16; 16] = reserve_ports(&mut HashSet::new());
         let mut seen = std::collections::HashSet::new();
         for port in ports {
             assert!(seen.insert(port), "port {port} handed out twice: {ports:?}");
         }
+    }
+
+    /// Ports already handed out are never handed out again, even after their
+    /// listeners are gone. This is the executor-startup race: executor 0's
+    /// ports are released before its process binds them, and the next
+    /// reservation must not pick one of them up.
+    #[test]
+    fn reserved_ports_skip_ports_already_taken() {
+        let mut taken = HashSet::new();
+        let first: [u16; 8] = reserve_ports(&mut taken);
+        // The listeners behind `first` are closed, so the kernel is free to
+        // hand those numbers out again; only `taken` keeps them away.
+        for _ in 0..64 {
+            let next: [u16; 2] = reserve_ports(&mut taken);
+            for port in next {
+                assert!(
+                    !first.contains(&port),
+                    "port {port} reserved twice: {first:?} then {next:?}"
+                );
+            }
+        }
+        assert_eq!(taken.len(), 8 + 64 * 2);
     }
 
     #[tokio::test]
